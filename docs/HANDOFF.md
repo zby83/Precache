@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.1.1（骨架）** · 2026-12-16
+**当前版本：0.1.2（骨架）** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -42,8 +42,13 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
 M1 内容：client + daemon + 单 worker(shared) + eval 协议；验收 `rakuish -e '1+1'`
 落地 P50 ≤ 100 ms。拆解建议：
 
-1. **Q-01 先定客户端实现语言**（未决）：设计文档推荐非 Raku（PowerShell ≤ 50 ms /
-   编译型小程序）；若用 Raku 则退化为 0.318 s 底层开销。→ 先和用户确认。
+1. **Q-01 已定（2026-12-16 用户拍板）：客户端 shim 用 Raku 写**，就是本模块的 bin
+   脚本 `bin/precache`（shebang `#!/usr/bin/env raku`），META6 加
+   `"bin": ["bin/precache"]`——zef 安装时自动生成 .exe 包装器（同 rakuish.exe 模式：
+   包装脚本 MAIN 里 `CompUnit::RepositoryRegistry.run-script("precache")`）。
+   代价要知道：shim 自身仍是 Raku 启动成本（实测 rakuish --version 0.615s、
+   raku -e '1' 0.213s）→ 加速后约 1.7s → 0.4~0.6s（~3-4 倍），不是 20 倍；
+   要 20 倍以后再换原生 shim（协议不变）。
 2. `lib/Precache/Daemon.rakumod` + `bin/precache-daemon.raku`：单实例锁、
    绑 127.0.0.1:0 写 runtime.json（pid/port/token/proto/started_at/raku_version）、
    accept 循环、hello 握手校验 token、请求队列、超时强杀、空闲自杀（30 min）。
@@ -58,7 +63,7 @@ M1 内容：client + daemon + 单 worker(shared) + eval 协议；验收 `rakuish
 
 ## 未决问题（设计文档 §15，原样保留）
 
-Q-01 客户端实现语言（M1 前定）· Q-02 shared 判定规则漏判率（M2 后）· Q-03 默认 worker
+Q-01 已定（Raku bin 脚本 + zef 生成可执行包装器，见上）· Q-02 shared 判定规则漏判率（M2 后）· Q-03 默认 worker
 数 · Q-04 空闲自杀 30 min · Q-05 快照是否入库 · Q-06 文件监听预热 · Q-07 能否借用 REPL
 进程做 worker · Q-08 多请求流水线。
 
