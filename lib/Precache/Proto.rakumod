@@ -53,3 +53,23 @@ our sub hello-frame(Str:D $token --> Buf:D) is export {
 our sub ping-frame(Int:D $id --> Buf:D) is export {
     encode-frame(%( op => 'ping', id => $id ))
 }
+
+#| 从 socket 上按帧读：每次 next-frame 阻塞到拿到一条完整消息（分片自动累积）；
+#| 连接关闭/EOF → Nil。调用方持有同一对象连续读（半包粘包都靠 $!buf 消化）。
+class FrameReader is export {
+    has $.sock;
+    has Buf $.buf = Buf.new;
+
+    method next-frame(--> Hash) {
+        loop {
+            my $dec = decode-frame($!buf);
+            if $dec.defined {
+                $!buf = $dec<rest>;
+                return $dec<msg>;
+            }
+            my $more = try $!sock.recv(65536, :bin);
+            return Nil unless $more.defined && $more.elems;
+            $!buf.append($more);
+        }
+    }
+}

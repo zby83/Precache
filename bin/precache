@@ -1,0 +1,17 @@
+#!/usr/bin/env raku
+# precache —— 前置 shim（设计文档 §6.1，M1 版）。
+#
+# 用法：precache -e '<code>'      （M1 只接这一种；其它一律透明降级到原生 raku）
+#
+# 逻辑：读 runtime.json → loopback TCP 连 daemon → hello 握手 → 发 eval 帧 →
+# 转发 chunk 到 stdout/stderr → 按 done 的 exit_code 退出。
+# 任何一步失败 → 透明降级：run($*EXECUTABLE, |@*ARGS)（G5 硬约束）。
+# 环境变量 PRECACHE_DISABLE=1 强制降级（设计文档 §7.6 全局开关的通用版）。
+#
+# 本文件只做「加 lib 路径 + 调 Shim 模块」——重逻辑都在可预编译的
+# Precache::Shim 里，避免每次启动重新编译一大段脚本（实测省 ~150 ms）。
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use Precache::Shim;
+
+exit shim-main(@*ARGS);

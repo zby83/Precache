@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.1.2（骨架）** · 2026-12-16
+**当前版本：0.2.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -37,29 +37,44 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
 - `bin/precache-doctor.raku`：骨架版（状态盘点；--why 待 M5，--gc 待 M4）。
 - 四套 **67 断言**全绿（t/01 20 + t/02 34 + t/03 8 + t/04 5）。
 
-## 下一步 = M1 骨架（设计文档 §13.1）
+## v0.2.0 / M1 已完成（2026-12-16）
 
-M1 内容：client + daemon + 单 worker(shared) + eval 协议；验收 `rakuish -e '1+1'`
-落地 P50 ≤ 100 ms。拆解建议：
+- **Q-01 已定（用户拍板）**：客户端 shim 用 Raku 写 → `bin/precache`（只几行：use lib
+  + use Precache::Shim；逻辑在可预编译模块里，附件脚本自身编译省 ~150 ms）；
+  META6 `"bin": ["precache"]`，zef 安装自动生成 .exe 包装器。
+- `lib/Precache/Shim.rakumod`：读 runtime.json → loopback TCP → hello 握手 → eval →
+  chunk 转发到 stdout/stderr → 按 done 的 exit_code 退出；任何失败降级
+  `run($*EXECUTABLE, |@args)`（G5）；`PRECACHE_DISABLE=1` 强制降级。
+  M1 只接 `-e '<code>'`（两参数形态），其余（脚本 / -I / -M …）全部降级。
+- `bin/precache-daemon.raku`：单实例（runtime.json 端口探测）、绑 127.0.0.1:0、
+  token 32 字节、写 runtime.json（pid/port/token/proto/started_at/raku_version）、
+  accept 循环（worker-hello / hello 两类）、按需 spawn worker、串行转发；
+  worker 死 → done exit_code=70；写失败自动重拉一次。
+- `bin/precache-worker.raku`：常驻 Rakudo；EVAL + 捕获 $*OUT/$*ERR（Capture 类）；
+  chunk(out/err) + done(exit_code/err) 帧。
+- `lib/Precache/Proto.rakumod` 加 `FrameReader`（socket 按帧读；`recv(:bin)` 拿 Buf）。
+- 实测（本机，10 次中位）：`precache -e 'say 1+1'` 热请求 **368 ms**（首请求 ~1.1 s
+  含 worker 冷启）；`rakuish -e 'say 1+1'` 基线 1193 ms；`raku -e 'say 1+1'` 173 ms。
+  → 对 rakuish 约 3.2×；对简单 raku -e 反而变慢（Raku shim 自身 ~300 ms 启动，
+  Q-01 的代价，已记录）。
+- 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
+  warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
 
-1. **Q-01 已定（2026-12-16 用户拍板）：客户端 shim 用 Raku 写**，就是本模块的 bin
-   脚本 `bin/precache`（shebang `#!/usr/bin/env raku`），META6 加
-   `"bin": ["bin/precache"]`——zef 安装时自动生成 .exe 包装器（同 rakuish.exe 模式：
-   包装脚本 MAIN 里 `CompUnit::RepositoryRegistry.run-script("precache")`）。
-   代价要知道：shim 自身仍是 Raku 启动成本（实测 rakuish --version 0.615s、
-   raku -e '1' 0.213s）→ 加速后约 1.7s → 0.4~0.6s（~3-4 倍），不是 20 倍；
-   要 20 倍以后再换原生 shim（协议不变）。
-2. `lib/Precache/Daemon.rakumod` + `bin/precache-daemon.raku`：单实例锁、
-   绑 127.0.0.1:0 写 runtime.json（pid/port/token/proto/started_at/raku_version）、
-   accept 循环、hello 握手校验 token、请求队列、超时强杀、空闲自杀（30 min）。
-3. `lib/Precache/Worker.rakumod` + `bin/precache-worker.raku`：作为子进程起 Rakuish
-   （**必须走 Rakuish Cell/Eval 层**，不能裸 EVAL；见 §6.3 硬性要求 1）；流式 chunk 帧。
-   ⚠ Rakuish 已有 `Rakuish::Eval::Server`（stdin/stdout JSON 行协议）可参考，但其协议
-   是行 JSON 不是本项目的长度前缀帧——worker 适配层要自己写。
-4. client shim（按 Q-01 决定）：读 runtime.json → TCP 连 200 ms 超时 → 发帧 → 转发
-   stdout/stderr/exit code；任何异常 exec `raku bin/rakuish <argv>`（G5 降级）。
-5. 测试：M1 验收 = 1000 次 `-e '1+1'` 的 P50/P95；降级路径测试（daemon 不在 → 结果
-   与直跑一致）。
+## M1 已知限界 / 下一步 M2（设计文档 §13.1）
+
+- 未做：隔离分级调度（Isolation 模块已有但未接入）、isolated 一次性 worker、超时强杀、
+  空闲自杀、队列反压、蓝绿轮换、请求 timing 字段、`status`/`recycle` op、daemon 自动拉起
+  （M1 需手动起 daemon，shim 不自动 spawn）。
+- 已知坑（本机踩过）：
+  - `IO::Socket::INET.recv` 默认返回 Str —— 必须 `recv(65536, :bin)` 拿 Buf
+    （否则 append 到 Buf 报 expected uint8 but got Str）。
+  - 脚本文件每次启动都重新编译（不走 precomp）；重逻辑要放模块里：
+    bin/precache 573 ms → 拆 Shim 模块后 379 ms。
+  - worker 里 `exit` 会直接杀 worker（隔离未做）；daemon 见 worker 断 → done exit 70。
+  - Proc::Async.start 的 Promise 在 kill 后 await 会抛；验收测试里别 await。
+  - EVAL 的结果不打印（与 `raku -e` 一致：sink context）。
+- 验收线修正：设计文档 M1 写 P50 ≤ 100 ms 是「非 Raku shim」的假设；Q-01 定 Raku shim
+  后实测 ~368 ms 受 shim 自身启动限制，daemon→worker 段仅数十 ms。
 
 ## 未决问题（设计文档 §15，原样保留）
 
