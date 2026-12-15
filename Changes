@@ -1,0 +1,19 @@
+# Changes
+
+## 0.1.0 - 2026-12-16
+
+- **项目立项**：按 `docs/DESIGN.md`（Precache 设计文档 v0.1 草案，868 行）起仓。
+- 纯核心模块（已实现 + 单测）：
+  - `Precache::Proto` — 帧编解码：4 字节大端长度前缀 + UTF-8 JSON body；
+    半包返回 Nil、粘包 rest 切片、MAX-FRAME 16 MiB 上限防畸形帧；hello / ping 构造器。
+  - `Precache::Paths` — 磁盘布局 `~/.precache/`（runtime.json / daemon.lock /
+    daemon.log / metrics.jsonl / snapshots）；`PRECACHE_HOME` 可覆盖；ensure-dirs 幂等。
+  - `Precache::Isolation` — 隔离分级静态筛查（设计文档 §7.1）：
+    强标记 → isolated（%*ENV / spurt·slurp·shell·run·proc·open / .^add_method 等 /
+    does·but / BEGIN·CHECK·INIT / use·require / sub MAIN / exit·quit）；
+    弱标记与未知函数调用 → recycled；其余 → shared；剥注释与字符串字面量后判。
+    `resolve-mode`（auto → classify，未知值保守 isolated）、`one-shot`。
+- `bin/precache-doctor.raku` — 骨架版状态盘点（无 runtime.json 报 not running / 有则读 pid·port；
+  `--why` 待 M5、`--gc` 待 M4）。
+- 验收：四套 **67 断言**（t/01 20 + t/02 34 + t/03 8 + t/04 5）全绿。
+- 未做（待 M1）：client shim、daemon、worker、eval 协议落地；Q-01（客户端实现语言）未决。

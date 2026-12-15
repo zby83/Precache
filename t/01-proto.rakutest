@@ -1,0 +1,68 @@
+use Test;
+use lib 'lib';
+use Precache::Proto;
+
+# 帧编解码（设计文档 §8.1）：4 字节大端长度前缀 + UTF-8 JSON。
+
+# ---- 往返 ---------------------------------------------------------------------
+{
+    my %msg = id => 4711, op => 'eval', code => '1+1', isolation => 'auto';
+    my $frame = encode-frame(%msg);
+    ok $frame.elems > 4, '编码产出带长度前缀的帧';
+    my $n = ($frame[0] +< 24) + ($frame[1] +< 16) + ($frame[2] +< 8) + $frame[3];
+    is $n, $frame.elems - 4, '长度前缀 = body 字节数';
+
+    my $dec = decode-frame($frame);
+    ok $dec.defined, '完整帧能解出';
+    is $dec<msg><id>, 4711, 'id 还原';
+    is $dec<msg><op>, 'eval', 'op 还原';
+    is $dec<msg><code>, '1+1', 'code 还原';
+    is $dec<rest>.elems, 0, '无剩余字节';
+}
+
+# ---- 半包 → Nil；凑齐后能解 ------------------------------------------------
+{
+    my $frame = encode-frame(%( op => 'ping', id => 7 ));
+    nok decode-frame($frame.subbuf(0, 3)).defined, '不足 4 字节 → Nil';
+    nok decode-frame($frame.subbuf(0, $frame.elems - 1)).defined,
+      'body 缺一字节 → Nil';
+    my $dec = decode-frame($frame);
+    ok $dec.defined, '补齐后解出';
+    is $dec<msg><op>, 'ping', 'ping 帧还原';
+}
+
+# ---- 粘包：一缓冲多帧，rest 是下一帧起点 -------------------------------------
+{
+    my $two = encode-frame(%( op => 'done', id => 1 ))
+            ~ encode-frame(%( op => 'done', id => 2 ));
+    my $d1 = decode-frame($two);
+    is $d1<msg><id>, 1, '第一帧是 id=1';
+    my $d2 = decode-frame($d1<rest>);
+    is $d2<msg><id>, 2, 'rest 解出第二帧 id=2';
+    is $d2<rest>.elems, 0, '第二帧之后无剩余';
+}
+
+# ---- 非 ASCII（UTF-8 body）--------------------------------------------------
+{
+    my $dec = decode-frame(encode-frame(%( text => '中文 ✓' )));
+    is $dec<msg><text>, '中文 ✓', 'UTF-8 body 往返';
+}
+
+# ---- hello / ping 构造器 ----------------------------------------------------
+{
+    my $h = decode-frame(hello-frame('tok-123'))<msg>;
+    is $h<op>, 'hello', 'hello-frame op';
+    is $h<token>, 'tok-123', 'hello-frame token';
+    is $h<proto>, PROTO-VERSION, 'hello-frame 带协议版本';
+    is decode-frame(ping-frame(9))<msg><id>, 9, 'ping-frame id';
+}
+
+# ---- 畸形长度：超过 MAX-FRAME 直接 die --------------------------------------
+{
+    # 长度前缀 = 0x01000001 = MAX-FRAME + 1
+    my $huge = Buf.new(0x01, 0x00, 0x00, 0x01);
+    throws-like { decode-frame($huge) }, Exception,
+      '长度前缀超上限 → die（防畸形帧吃光内存）';
+}
+
+done-testing;

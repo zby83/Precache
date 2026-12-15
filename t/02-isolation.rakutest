@@ -1,0 +1,40 @@
+use Test;
+use lib 'lib';
+use Precache::Isolation;
+
+# 隔离分级静态筛查（设计文档 §7.1）：保守偏严，宁可 isolated 不可错。
+
+# ---- shared：显然纯的表达式 ------------------------------------------------
+for '1 + 1', 'say "hello"', 'say(1 + 2)', 'my $x = 42; $x * 2',
+    '[1, 2, 3].sum', 'sort <b a c>' -> $code {
+    is classify($code), 'shared', "shared: $code";
+}
+
+# ---- isolated：强标记 ------------------------------------------------------
+for '%*ENV<FOO> = "1"', 'spurt "a.txt", "hi"', 'my $t = slurp "x"',
+    'shell "ls"', 'BEGIN { 1 }', 'use Foo::Bar', 'require Foo',
+    'sub MAIN { }', 'exit 3', 'class C does SomeRole { }',
+    '$obj.^add_method("m", sub { })', 'my $x = 1 but Str' -> $code {
+    is classify($code), 'isolated', "isolated: $code";
+}
+
+# ---- recycled：弱标记 / 未知函数 -------------------------------------------
+for 'our $shared = 1', 'class Foo { }', 'role R { }', 'sub f { 1 }',
+    'multi sub g(1) { }', 'foo(1, 2)', 'Bar::Baz(3)' -> $code {
+    is classify($code), 'recycled', "recycled: $code";
+}
+
+# ---- 字符串/注释里的关键字不算（剥噪后判） ---------------------------------
+is classify('say "the shell is open"'), 'shared', '字符串里的 shell/open 不触发 isolated';
+is classify('1 + 1 # BEGIN'), 'shared', '注释里的 BEGIN 不触发 isolated';
+
+# ---- resolve-mode / one-shot ------------------------------------------------
+is resolve-mode('auto', '1+1'), 'shared', 'auto → classify 得 shared';
+is resolve-mode('auto', 'spurt "a", "b"'), 'isolated', 'auto → classify 得 isolated';
+is resolve-mode('isolated', '1+1'), 'isolated', '显式隔离不被改写';
+is resolve-mode('shared', 'spurt "a", "b"'), 'shared', '显式 shared 原样尊重（调用方担责）';
+is resolve-mode('bogus', '1+1'), 'isolated', '未知模式 → 保守 isolated';
+ok one-shot('isolated'), 'isolated 是一次性';
+nok one-shot('shared'), 'shared 不是一次性';
+
+done-testing;

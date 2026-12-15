@@ -1,0 +1,22 @@
+{
+  "name": "Precache",
+  "version": "0.1.0",
+  "auth": "zef:skyter10086",
+  "authors": [
+    "zef:skyter10086"
+  ],
+  "description": "Rakuish 常驻加速层：把每次进程启动的 1.4 s 固定成本摊销成几十毫秒（client / daemon / worker + 隔离分级 + precomp 快照）",
+  "license": "MIT",
+  "raku": ">=2025.12",
+  "depends": [
+    "JSON::Fast"
+  ],
+  "test-depends": [
+    "Test"
+  ],
+  "provides": {
+    "Precache::Isolation": "lib/Precache/Isolation.rakumod",
+    "Precache::Paths": "lib/Precache/Paths.rakumod",
+    "Precache::Proto": "lib/Precache/Proto.rakumod"
+  }
+}

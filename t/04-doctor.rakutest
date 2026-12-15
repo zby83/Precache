@@ -1,0 +1,29 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+
+# precache-doctor 骨架版：无 daemon 时输出 "not running"；有 runtime.json 时读出摘要。
+
+my $tmp = $*TMPDIR.add("precache-doc-test-{$*PID}");
+$tmp.mkdir;
+END { try { $tmp.dir».unlink; $tmp.rmdir } }
+
+%*ENV<PRECACHE_HOME> = $tmp.Str;
+
+my $lib = $?FILE.IO.parent.parent.add('lib').absolute;
+my $script = $?FILE.IO.parent.parent.add('bin').add('precache-doctor.raku').absolute;
+
+my $out = run($*EXECUTABLE, "-I$lib", $script, :out, :err).out.slurp;
+like $out, /'Precache 状态'/, 'doctor 输出标题';
+like $out, /'not running'/, '无 runtime.json → 报 not running（L2 降级）';
+
+# 写一份 runtime.json → doctor 读出 pid/port
+runtime-file.spurt('{"pid":1234,"port":5678,"proto":"1","started_at":"2026-12-16T00:00:00+08:00"}');
+my $out2 = run($*EXECUTABLE, "-I$lib", $script, :out, :err).out.slurp;
+like $out2, /'pid=1234'/, 'doctor 读出 pid';
+like $out2, /'port=5678'/, 'doctor 读出 port';
+
+my $out3 = run($*EXECUTABLE, "-I$lib", $script, '--why', :out, :err).out.slurp;
+like $out3, /'M5'/, '--why 骨架版提示待 M5';
+
+done-testing;

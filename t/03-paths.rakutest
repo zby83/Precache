@@ -1,0 +1,25 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+
+# 磁盘布局（设计文档 §9）+ PRECACHE_HOME 覆盖（测试隔离）。
+
+my $tmp = $*TMPDIR.add("precache-test-{$*PID}");
+$tmp.mkdir;
+END { try { $tmp.dir».unlink; $tmp.rmdir } }
+
+%*ENV<PRECACHE_HOME> = $tmp.Str;
+
+is precache-root.Str, $tmp.absolute.Str, 'PRECACHE_HOME 覆盖根目录';
+is runtime-file.Str, $tmp.add('runtime.json').absolute.Str, 'runtime.json 路径';
+is lock-file.Str, $tmp.add('daemon.lock').absolute.Str, 'daemon.lock 路径';
+is log-file.Str, $tmp.add('daemon.log').absolute.Str, 'daemon.log 路径';
+is metrics-file.Str, $tmp.add('metrics.jsonl').absolute.Str, 'metrics.jsonl 路径';
+is snapshots-dir.Str, $tmp.add('snapshots').absolute.Str, 'snapshots 路径';
+
+ensure-dirs;
+ok snapshots-dir.d, 'ensure-dirs 建好 snapshots 目录';
+ensure-dirs;   # 幂等
+ok snapshots-dir.d, 'ensure-dirs 幂等';
+
+done-testing;
