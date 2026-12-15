@@ -1,6 +1,19 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.1.0（骨架）** · 2026-12-16
+**当前版本：0.1.1（骨架）** · 2026-12-16
+
+## 范围（2026-12-16 用户澄清，重要）
+
+**Precache 面向所有 Raku 程序通用**（任意 `raku` 脚本 / `-e` / 模块依赖树），
+**不限于 Rakuish**。设计文档 `docs/DESIGN.md` 以 Rakuish 为首个接入用例与实测基准；
+其中 Rakuish 特定内容（Tier 1 减重、Cell 层、§12 源码重构）视为**首个用例的接入形态**。
+通用程序接入口径：
+
+- 目标命令：`raku <script> args` / `raku -e '...'`（rakuish 只是把 `raku` 换成 `rakuish`）
+- worker 预加载：任意项目的模块清单（可配置），不是固定 Rakuish::CLI
+- 降级：任何异常 → `exec raku <原 argv>`（对 rakuish 则为 `raku bin/rakuish <argv>`）
+- 执行语义：普通 Raku 程序**没有** Rakuish 的 Cell 层可走；通用 worker 需要处理脚本
+  顶层语义（@*ARGS / $*PROGRAM / MAIN / BEGIN / cwd / stdin）——M1 要单独设计这一块
 
 ## 项目是什么
 

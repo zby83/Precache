@@ -1,18 +1,20 @@
 # Precache
 
-**当前版本：0.1.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.1.1**（以 `META6.json` 为唯一事实来源）
 
-> 把 Rakuish 每次进程启动必须重付的 1.4 s 固定成本，通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
+> **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
-Precache 是 [Rakuish](../rakuish) 的**常驻加速层**：不是依赖层。任何"因为服务没起来所以跑不了"都是设计失败（设计文档 G5 硬约束）——daemon 全挂时透明降级直跑，慢回 1.5 s 但结果一致。
+**范围**：所有 Raku 程序都能用 Precache 提速，不限于 Rakuish——任何 `raku` 脚本、`-e` 表达式、模块依赖树都可接入（设计文档 `docs/DESIGN.md` 里 Rakuish 是**首个接入用例**与实测基准；通用化的接口口径见 `docs/HANDOFF.md`）。
+
+Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以跑不了"都是设计失败（设计文档 G5 硬约束）——daemon 全挂时透明降级直跑，慢回 1.5 s 但结果一致。
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
 
-## 状态（v0.1.0 骨架）
+## 状态（v0.1.1 骨架）
 
 | 项 | 状态 |
 | :--- | :--- |
-| 设计文档 | ✅ `docs/DESIGN.md`（从侧栏文档原样入库） |
+| 设计文档 | ✅ `docs/DESIGN.md`（从侧栏文档原样入库 + 范围补注） |
 | `Precache::Proto` 帧编解码 | ✅ 已实现 + 单测（4 字节大端长度 + UTF-8 JSON；半包/粘包/上限） |
 | `Precache::Paths` 磁盘布局 | ✅ 已实现 + 单测（`~/.precache`，`PRECACHE_HOME` 可覆盖） |
 | `Precache::Isolation` 静态筛查 | ✅ 第一版启发式 + 单测（shared / recycled / isolated） |
@@ -23,26 +25,26 @@ Precache 是 [Rakuish](../rakuish) 的**常驻加速层**：不是依赖层。�
 
 ```
 调用方 → precache-client（非 Raku 的轻 shim，<50ms）→ precache-daemon（调度/路由/超时）
-                                                          └→ precache-worker A/B（蓝绿轮换，常驻加载 Rakuish）
+                                                          └→ precache-worker A/B（蓝绿轮换，常驻预加载目标模块）
 ```
 
-- **client**：读 `~/.precache/runtime.json` → loopback TCP 发帧；任何异常 → **透明降级** `exec raku bin/rakuish …`
-- **daemon**：队列 / 路由 / 计时 / 强杀；不加载 Rakuish、不执行用户代码
-- **worker**：真正执行用户代码（必须走 Rakuish Cell 层，不能裸 EVAL）
+- **client**：读 `~/.precache/runtime.json` → loopback TCP 发帧；任何异常 → **透明降级** `exec raku <原命令>`
+- **daemon**：队列 / 路由 / 计时 / 强杀；不加载目标模块、不执行用户代码
+- **worker**：真正执行用户代码的常驻 Rakudo 进程（预加载哪些模块由项目配置；Rakuish 用例走它自己的 Cell 层）
 - 隔离三档：`shared`（长期复用）/ `recycled`（处理完强制轮换）/ `isolated`（一次性进程）
 
 ## 里程碑（设计文档 §13）
 
 | 里程碑 | 内容 | 验收线 |
 | :--- | :--- | :--- |
-| **M1 骨架** | client + daemon + 单 worker(shared) + eval 协议 | `rakuish -e '1+1'` P50 ≤ 100 ms |
+| **M1 骨架** | client + daemon + 单 worker(shared) + eval 协议 | 任意 `raku -e '1+1'` P50 ≤ 100 ms（Rakuish 用例 `rakuish -e '1+1'`） |
 | M2 隔离分级 | 三档判定 + isolated 执行 + 超时强杀 | 三类样本结果与直跑逐字节一致 |
 | M3 蓝绿轮换 | worker 轮换 + 内存封顶 | 连续 5000 次，RSS ≤ 500 MB，无请求失败 |
 | M4 缓存快照 | 快照生成/铺开/GC + 后台预热 | 跨机铺开 152 s → ≤ 5 s |
 | M5 诊断 | doctor 全部检查项 + `--why` 归因 | 10 种降级场景准确归因 |
 | M6 减重（外部） | 消费 Reku 分区清单 / 源码 Tier 1 落地 | Tier 1 模块数 ≤ 12，冷启 ≤ 0.6 s |
 
-M1–M5 完全在 Precache 范围内；**M6 是外部依赖项**（Reku + Rakuish 源码重构），单独排期。
+M1–M5 完全在 Precache 范围内；**M6 是外部依赖项**（Reku + 源码重构），单独排期。
 
 ## 目录
 
@@ -74,7 +76,7 @@ PRECACHE_HOME=$TMPDIR/pc-demo C:/rakudo/bin/raku.exe -Ilib bin/precache-doctor.r
 
 ## 相关项目
 
-- [Rakuish](../rakuish) — 被加速对象（`bin/rakuish`，Raku REPL/脚本入口）
+- [Rakuish](../rakuish) — 首个接入用例（`bin/rakuish`，Raku REPL/脚本入口；实测基准来自它）
 - [Reku](../Reku) — 静态工具集；给 Precache 提供符号级可达集分区清单（M6 外部依赖，非硬依赖）
 
 ## 许可

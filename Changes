@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.1 - 2026-12-16
+
+- **范围澄清（用户）**：Precache 面向**所有 Raku 程序**通用，不限于 Rakuish——
+  rakuish 只是首个接入用例与实测基准。
+- 文档口径更新：README 定位 / META6 description / DESIGN.md 加范围补注 /
+  HANDOFF 增「通用化接入口径」（目标命令、worker 预加载清单可配、降级、通用 worker
+  的脚本语义问题待 M1 设计）。
+- 代码未改（Isolation/Proto/Paths 本就与 Rakuish 无关）；四套 67 断言不变。
+
 ## 0.1.0 - 2026-12-16
 
 - **项目立项**：按 `docs/DESIGN.md`（Precache 设计文档 v0.1 草案，868 行）起仓。
