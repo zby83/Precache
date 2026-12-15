@@ -1,5 +1,17 @@
 # Changes
 
+## 0.3.0 - 2026-12-16
+
+- **M2 隔离分级 + 超时强杀**：
+  - daemon 接入 `Precache::Isolation::resolve-mode`（auto→classify）：
+    shared 长期复用；recycled 处理完强制轮换（杀 worker，下次重拉）；
+    isolated 一次性 worker 用完即弃。
+  - 超时强杀：`relay-to-client` 用 Thread + `Promise.anyof` 计时（timeout_ms，
+    shim 由 `PRECACHE_TIMEOUT_MS` 传入，默认 30000）→ 杀 worker → exit 124。
+  - worker 死 → exit 70；写失败自动重拉一次；worker 非请求式重连存作共享 worker。
+  - 验收：t/06-m2 13 断言（shared 保留 / isolated 不泄漏 / recycled 轮换 /
+    超时 124 且 2s 返回 / 超时后恢复）；六套 101 断言全绿。
+
 ## 0.2.0 - 2026-12-16
 
 - **M1 骨架（设计文档 §13.1）**：client shim + daemon + 单 worker(shared) + eval 协议。

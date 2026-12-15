@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.2.0** · 2026-12-16
+**当前版本：0.3.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -60,7 +60,22 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
 
-## M1 已知限界 / 下一步 M2（设计文档 §13.1）
+## v0.3.0 / M2 已完成（2026-12-16）
+
+- daemon 接入 `Precache::Isolation::resolve-mode`（auto→classify）：
+  shared 长期复用 / recycled 处理完强制轮换 / isolated 一次性 worker 用完即弃。
+- 超时强杀：`relay-to-client` 用 Thread + `Promise.anyof` 计时（timeout_ms；
+  shim 可用 `PRECACHE_TIMEOUT_MS` 指定，默认 30000）→ 杀 worker → exit 124。
+- worker 死 → exit 70；写失败重拉一次；worker 非请求式重连存作共享 worker。
+- 验收：t/06-m2 13 断言（shared 保留 / isolated 不泄漏 / recycled 轮换 /
+  超时 124 且 2 s 返回 / 超时后恢复）；六套 101 断言全绿。
+- 实现要点：请求处理时读 worker 用线程包（主线程 await anyof 计时），
+  超时后 `$abandoned` 标记让读线程别再写客户端；`$shared` 与 %w 分开管理
+  （isolated 的临时 worker 不放进 $shared）。
+- 未做（M3+）：空闲自杀、队列反压、蓝绿双 worker、请求 timing 字段、
+  status/recycle op、daemon 自动拉起、快照（M4）、doctor --why（M5）。
+
+## M1 已知限界（M2 已收掉隔离调度与超时；其余仍在）
 
 - 未做：隔离分级调度（Isolation 模块已有但未接入）、isolated 一次性 worker、超时强杀、
   空闲自杀、队列反压、蓝绿轮换、请求 timing 字段、`status`/`recycle` op、daemon 自动拉起

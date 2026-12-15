@@ -1,0 +1,78 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+
+# M2 端到端：隔离分级（shared / recycled / isolated）+ 超时强杀。
+
+my $tmp = $*TMPDIR.add("precache-m2-{$*PID}");
+$tmp.mkdir;
+%*ENV<PRECACHE_HOME> = $tmp.Str;
+
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+my $shim = $root.add('bin').add('precache').absolute.Str;
+
+sub shim-run(*@args --> List) {
+    my $p = run($exe, $shim, |@args, :out, :err);
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    ($p.exitcode, $out, $err)
+}
+
+END { try { $tmp.dir».unlink; $tmp.rmdir } }
+
+my $daemon = Proc::Async.new($exe, $daemon-script);
+my $done = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 20 { sleep 0.2 }
+ok runtime-file.e, 'daemon 写出 runtime.json';
+
+# ---- shared：跨请求状态保留（对照组）--------------------------------------
+{
+    my ($c1) = shim-run('-e', '$GLOBAL::m2 = 11');
+    is $c1, 0, 'shared 写 exit 0';
+    my ($c2, $o2) = shim-run('-e', 'say $GLOBAL::m2');
+    is $o2.trim, '11', 'shared：跨请求状态保留';
+}
+
+# ---- isolated：%*ENV 赋值 → 一次性 worker，不污染后续 ----------------------
+{
+    my ($c1) = shim-run('-e', '%*ENV<PC_POISON> = "yes"');
+    is $c1, 0, 'isolated 请求 exit 0';
+    my ($c2, $o2) = shim-run('-e', 'say(%*ENV<PC_POISON> // "clean")');
+    is $c2, 0, 'isolated 后续 exit 0';
+    is $o2.trim, 'clean', 'isolated：环境变量没泄漏到后续（一次性 worker）';
+}
+
+# ---- recycled：含 sub 定义 → 处理完强制轮换 → 共享状态被清 ----------------
+{
+    my ($c1) = shim-run('-e', 'sub m2-helper { 42 }; $GLOBAL::m2r = 1');
+    is $c1, 0, 'recycled 请求 exit 0';
+    my ($c2, $o2) = shim-run('-e', 'say($GLOBAL::m2r // "rotated")');
+    is $o2.trim, 'rotated', 'recycled：处理完即轮换（共享状态清空）';
+}
+
+# ---- 超时强杀 ---------------------------------------------------------------
+{
+    %*ENV<PRECACHE_TIMEOUT_MS> = '1500';
+    my $t = now;
+    my ($c, $o, $e) = shim-run('-e', 'sleep 20');
+    my $secs = now - $t;
+    %*ENV<PRECACHE_TIMEOUT_MS>:delete;
+    is $c, 124, '超时 → exit 124';
+    like $e, /'超时'/, '超时消息进 stderr';
+    ok $secs < 15, "超时很快返回（{round($secs, 1)} s < 15 s）";
+}
+
+# ---- 超时之后 worker 重建，正常请求还能用 -----------------------------------
+{
+    my ($c, $o) = shim-run('-e', 'say 7 * 6');
+    is $c, 0, '超时后恢复：exit 0';
+    is $o.trim, '42', '超时后恢复：输出 42';
+}
+
+$daemon.kill;
+sleep 0.5;
+
+done-testing;

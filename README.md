@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.2.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.3.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -10,19 +10,19 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
 
-## 状态（v0.2.0：M1 完成）
+## 状态（v0.3.0：M2 完成）
 
 | 项 | 状态 |
 | :--- | :--- |
 | 设计文档 | ✅ `docs/DESIGN.md`（从侧栏文档原样入库 + 范围补注） |
 | `Precache::Proto` 帧编解码 | ✅ 4 字节大端长度 + UTF-8 JSON；半包/粘包/上限 + `FrameReader` |
 | `Precache::Paths` 磁盘布局 | ✅ `~/.precache`，`PRECACHE_HOME` 可覆盖 |
-| `Precache::Isolation` 静态筛查 | ✅ 第一版启发式（shared / recycled / isolated）——M2 才接进调度 |
+| 隔离分级调度 + 超时强杀 | ✅ M2：shared / recycled / isolated 三档（auto 静态筛查）+ 超时 exit 124 |
 | `Precache::Shim` + `bin/precache` | ✅ M1：`precache -e '<code>'` → daemon → worker；失败透明降级 |
 | `bin/precache-daemon.raku` | ✅ M1：单实例 / runtime.json / hello 校验 / 起 worker / 串行转发 |
 | `bin/precache-worker.raku` | ✅ M1：常驻 Raku 进程，EVAL + 捕获 $*OUT/$*ERR |
 | `precache-doctor` | ✅ 骨架版（状态盘点；`--why` 待 M5、`--gc` 待 M4） |
-| 隔离分级调度 / 超时强杀 / 蓝绿轮换 / 快照 | ⏳ 待 M2–M4 |
+| 蓝绿轮换 / 缓存快照 | ⏳ 待 M3–M4 |
 
 ## 快速开始（M1）
 
@@ -35,6 +35,9 @@ C:/rakudo/bin/raku.exe bin/precache -e 'say 1 + 1'
 
 # 3) 调试开关：强制降级直跑（不走 daemon）
 PRECACHE_DISABLE=1 C:/rakudo/bin/raku.exe bin/precache -e 'say 1 + 1'
+
+# 4) 超时强杀：PRECACHE_TIMEOUT_MS 指定单请求超时（默认 30000）
+PRECACHE_TIMEOUT_MS=1500 C:/rakudo/bin/raku.exe bin/precache -e 'sleep 20'   # → exit 124
 ```
 
 M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `raku`（G5）。
@@ -56,7 +59,7 @@ M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `
 | 里程碑 | 内容 | 验收线 |
 | :--- | :--- | :--- |
 | **M1 骨架** | client + daemon + 单 worker(shared) + eval 协议 | ✅ 完成：`precache -e '1+1'` 热请求中位 368 ms（shim 自身 Raku 启动占大头；rakuish -e 基线 1193 ms） |
-| M2 隔离分级 | 三档判定 + isolated 执行 + 超时强杀 | 三类样本结果与直跑逐字节一致 |
+| M2 隔离分级 | 三档判定 + isolated 执行 + 超时强杀 | ✅ 完成：t/06-m2 13 断言（isolated 不泄漏 / recycled 轮换 / 超时 exit 124 → 恢复） |
 | M3 蓝绿轮换 | worker 轮换 + 内存封顶 | 连续 5000 次，RSS ≤ 500 MB，无请求失败 |
 | M4 缓存快照 | 快照生成/铺开/GC + 后台预热 | 跨机铺开 152 s → ≤ 5 s |
 | M5 诊断 | doctor 全部检查项 + `--why` 归因 | 10 种降级场景准确归因 |

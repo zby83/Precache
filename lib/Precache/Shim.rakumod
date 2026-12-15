@@ -27,9 +27,11 @@ sub try-serve(Str:D $code --> Int) {
     )));
     my $ack = $rd.next-frame;
     return -1 unless $ack.defined && ($ack<op> // '') eq 'ack';
+    my $timeout = (%*ENV<PRECACHE_TIMEOUT_MS> // '30000').Int;
+    $timeout = 30000 if $timeout <= 0;
     $sock.write(encode-frame(%(
         op => 'eval', id => 1, code => $code,
-        isolation => 'auto', cwd => $*CWD.Str, timeout_ms => 30000,
+        isolation => 'auto', cwd => $*CWD.Str, timeout_ms => $timeout,
     )));
     my $code-out = -1;
     loop {
