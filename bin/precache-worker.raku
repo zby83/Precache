@@ -26,7 +26,9 @@ class Capture {
 }
 
 my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($port));
-$sock.write(encode-frame(%( op => 'worker-hello', token => $token, proto => PROTO-VERSION )));
+$sock.write(encode-frame(%(
+    op => 'worker-hello', token => $token, proto => PROTO-VERSION, pid => $*PID,
+)));
 my $rd = FrameReader.new(sock => $sock);
 
 loop {

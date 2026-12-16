@@ -1,20 +1,20 @@
 #!/usr/bin/env raku
-# precache-daemon —— 调度与生命周期（设计文档 §6.2；v0.3.0 / M2 版）。
+# precache-daemon —— 调度与生命周期（设计文档 §6.2；v0.4.0 / M3 版）。
 #
-# M2 相对 M1 的变化：
-#   · 隔离分级接入：resolve-mode(auto→classify) → shared / recycled / isolated。
-#     - shared   ：长期 worker 复用
-#     - recycled ：长期 worker 处理完强制轮换（杀 worker，下次请求重拉）
-#     - isolated ：一次性 worker，用完即弃
-#   · 超时强杀：每个请求按 timeout_ms 计时；超时 → 杀 worker → 客户端收 exit 124。
-#   · worker 死了（died）→ exit 70；写失败自动重拉一次。
-# 约束：daemon 不加载用户模块、不执行用户代码。
-# 未做（M3+）：空闲自杀、队列反压、蓝绿双 worker、请求 timing 字段、status/recycle op。
+# M2：隔离分级（shared / recycled / isolated）+ 超时强杀（exit 124）。
+# M3：蓝绿轮换——
+#   · 触发：shared worker 服务请求数 ≥ PRECACHE_MAX_REQUESTS（默认 2000）
+#          或 每 PRECACHE_RSS_EVERY（默认 25）个请求查一次 RSS，超 PRECACHE_MAX_RSS_MB（默认 500）。
+#   · 做法：触发后后台线程 spawn 新 worker（不阻塞主循环），标为 pending；
+#          下一个请求到来时切换：新 worker 接管，旧 worker 立刻杀，计数清零。
+#   · worker 连接走独立监听口 $wserver（后台 spawn 不和客户端 accept 抢 accept）。
+# 未做（M4+）：空闲自杀、队列反压、请求 timing 字段、status/recycle op、快照。
 
 use lib $?FILE.IO.parent.parent.add('lib');
 use Precache::Proto;
 use Precache::Paths;
 use Precache::Isolation;
+use Precache::Proc;
 use JSON::Fast;
 
 my $worker-file = $?FILE.IO.parent.add('precache-worker.raku').absolute;
@@ -36,6 +36,8 @@ if runtime-file.e {
 ensure-dirs;
 my $server = IO::Socket::INET.new(:listen, :localaddr<127.0.0.1>, :localport(0));
 my $port = $server.localport;
+my $wserver = IO::Socket::INET.new(:listen, :localaddr<127.0.0.1>, :localport(0));
+my $wport = $wserver.localport;
 my $token = (^32).map({ (0..255).pick.fmt('%02x') }).join;
 
 runtime-file.spurt(to-json(%(
@@ -53,23 +55,37 @@ END {
 
 say "precache-daemon listening 127.0.0.1:$port pid=$*PID";
 
-# --- worker 管理 ---------------------------------------------------------------
-my $shared;   # 长期 worker（shared / recycled 用）：%( sock, rd, proc )；Nil = 没有
+# --- 轮换阈值 -----------------------------------------------------------------
+my Int $max-req = (%*ENV<PRECACHE_MAX_REQUESTS> // '2000').Int;
+$max-req = 2000 if $max-req <= 0;
+my Int $max-rss = (%*ENV<PRECACHE_MAX_RSS_MB> // '500').Int;
+my Int $rss-every = (%*ENV<PRECACHE_RSS_EVERY> // '25').Int;
+
+my Lock $spawn-lock .= new;
+my Lock $state-lock .= new;
+
+my $shared;          # 长期 worker：%( sock, rd, proc, pid )
+my $pending;         # 蓝绿：已就绪待接管的新 worker
+my Bool $rotating = False;
+my Int $served = 0;
 
 sub spawn-worker(--> Hash) {
-    my $proc = Proc::Async.new($raku, $worker-file, $port.Str, $token);
+    my $proc = Proc::Async.new($raku, $worker-file, $wport.Str, $token);
     try $proc.start;
     loop {
-        my $conn = $server.accept;
+        my $conn = $wserver.accept;
         my $rd = FrameReader.new(sock => $conn);
         my $f = $rd.next-frame;
         if $f.defined && ($f<op> // '') eq 'worker-hello'
            && ($f<token> // '') eq $token {
-            return %( sock => $conn, rd => $rd, proc => $proc );
+            return %( sock => $conn, rd => $rd, proc => $proc,
+                     pid => ($f<pid> // 0).Int );
         }
         try $conn.close;
     }
 }
+
+sub safe-spawn(--> Hash) { $spawn-lock.protect({ spawn-worker() }) }
 
 sub kill-worker(%w --> Nil) {
     try { %w<proc>.kill if (%w<proc> // Nil).defined }
@@ -80,8 +96,7 @@ sub send-done($conn, Int $id, Int $code, Str $err --> Nil) {
     try $conn.write(encode-frame(%( op => 'done', id => $id, exit_code => $code, err => $err )));
 }
 
-#| 把 worker 的帧转给客户端，直到 done 或超时/死亡。
-#| 返回 'done' | 'timeout' | 'died'。
+#| 把 worker 的帧转给客户端，直到 done 或超时/死亡。返回 'done' | 'timeout' | 'died'。
 sub relay-to-client($conn, %w, Int $timeout-ms --> Str) {
     my $result = Promise.new;
     my Bool $abandoned = False;
@@ -98,13 +113,27 @@ sub relay-to-client($conn, %w, Int $timeout-ms --> Str) {
     my $dl = Promise.in($timeout-ms / 1000);
     await Promise.anyof($result, $dl);
     if $result.status ~~ Planned {
-        # 超时：标记弃用，杀 worker（关 socket 让读线程解阻塞）
         $abandoned = True;
         kill-worker(%w);
         sleep 0.05;
         return 'timeout';
     }
     $result.result;
+}
+
+#| 触发蓝绿预热（后台）：spawn 新 worker → 放进 $pending 等下一个请求来切换。
+sub start-rotation(--> Nil) {
+    $state-lock.protect: {
+        return if $rotating || $pending.defined;
+        $rotating = True;
+    };
+    my $t = Thread.start({
+        my $w = safe-spawn();
+        $state-lock.protect: {
+            $pending = $w;
+            $rotating = False;
+        };
+    });
 }
 
 sub serve-client($conn, FrameReader $rd --> Nil) {
@@ -129,10 +158,18 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
 
         my %w;
         if $mode eq 'isolated' {
-            %w = spawn-worker();                 # 一次性 worker
+            %w = safe-spawn();
         }
         else {
-            $shared = spawn-worker() unless $shared.defined;
+            # 蓝绿切换：pending 就绪 → 新 worker 接管、旧 worker 立刻杀、计数清零
+            if $pending.defined {
+                my $old = $shared;
+                $shared = $pending;
+                $pending = Nil;
+                $served = 0;
+                kill-worker($old) if $old.defined;
+            }
+            $shared = safe-spawn() unless $shared.defined;
             %w = $shared;
         }
 
@@ -143,8 +180,8 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
             if $okw { $sent = True; last }
             kill-worker(%w);
             $shared = Nil unless $mode eq 'isolated';
-            if $mode eq 'isolated' { %w = spawn-worker() }
-            else { $shared = spawn-worker(); %w = $shared }
+            if $mode eq 'isolated' { %w = safe-spawn() }
+            else { $shared = safe-spawn(); %w = $shared }
         }
         unless $sent {
             send-done($conn, $id, 70, 'worker 无法启动');
@@ -163,10 +200,21 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
             $shared = Nil unless $mode eq 'isolated';
         }
 
-        # isolated 用完即弃；recycled 处理完强制轮换（下次请求重拉）
         if $mode eq 'isolated' || $mode eq 'recycled' {
             kill-worker(%w);
             $shared = Nil unless $mode eq 'isolated';
+        }
+        $served = 0 if $mode eq 'recycled';
+
+        # --- M3 蓝绿触发 ---
+        if $mode eq 'shared' && $res eq 'done' {
+            $served++;
+            my Bool $need = $served >= $max-req;
+            if !$need && $rss-every > 0 && $served % $rss-every == 0
+               && $shared.defined && ($shared<pid> // 0) > 0 {
+                $need = True if rss-mb($shared<pid>) > $max-rss;
+            }
+            start-rotation() if $need;
         }
     }
 }
@@ -178,18 +226,11 @@ loop {
     my $first = $rd.next-frame;
     unless $first.defined { try $conn.close; next }
     my $op = $first<op> // '';
-    if $op eq 'worker-hello' {
-        # 非请求式的 worker 连接（重连/遗留）：没有就留着当共享 worker
-        if ($first<token> // '') eq $token && !$shared.defined {
-            $shared = %( sock => $conn, rd => $rd );
-        }
-        else { try $conn.close }
-        next;
-    }
     if $op eq 'hello' {
         if ($first<token> // '') ne $token { try $conn.close; next }
         serve-client($conn, $rd);
         next;
     }
+    # 其它（含旧式 worker-hello）：worker 只走 $wserver，这里一律关
     try $conn.close;
 }

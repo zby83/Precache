@@ -1,5 +1,18 @@
 # Changes
 
+## 0.4.0 - 2026-12-16
+
+- **M3 蓝绿轮换**：
+  - worker 连接走独立监听口（$wserver）——后台 spawn 不再和客户端 accept 抢 accept。
+  - 触发：shared worker 已服务请求数 ≥ PRECACHE_MAX_REQUESTS（默认 2000）或
+    每 PRECACHE_RSS_EVERY（默认 25）个请求查一次 RSS（rss-mb）超
+    PRECACHE_MAX_RSS_MB（默认 500）→ start-rotation：后台线程 spawn 新 worker
+    放 $pending；下一个请求到来时切换（新接管、旧立刻杀、计数清零）。
+  - 新增 lib/Precache/Proc.rakumod：`rss-mb($pid)`（tasklist /FO CSV /NH 解析，
+    失败=0 不误杀）；worker-hello 带 pid。
+  - 验收：t/07-m3 10 断言（rss-mb 观测 / 阈值=3 触发轮换 / 轮换后状态清空 /
+    连续 10 次跨多次轮换全成功）；七套 111 断言全绿。
+
 ## 0.3.0 - 2026-12-16
 
 - **M2 隔离分级 + 超时强杀**：

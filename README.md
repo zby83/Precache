@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.3.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.4.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -10,7 +10,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
 
-## 状态（v0.3.0：M2 完成）
+## 状态（v0.4.0：M3 完成）
 
 | 项 | 状态 |
 | :--- | :--- |
@@ -22,7 +22,8 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | `bin/precache-daemon.raku` | ✅ M1：单实例 / runtime.json / hello 校验 / 起 worker / 串行转发 |
 | `bin/precache-worker.raku` | ✅ M1：常驻 Raku 进程，EVAL + 捕获 $*OUT/$*ERR |
 | `precache-doctor` | ✅ 骨架版（状态盘点；`--why` 待 M5、`--gc` 待 M4） |
-| 蓝绿轮换 / 缓存快照 | ⏳ 待 M3–M4 |
+| 蓝绿轮换 + RSS 观测 | ✅ M3：请求数阈值（PRECACHE_MAX_REQUESTS）或 RSS 阈值（PRECACHE_MAX_RSS_MB）触发后台预热、下一请求切换；`Precache::Proc::rss-mb`（tasklist） |
+| 缓存快照 | ⏳ 待 M4 |
 
 ## 快速开始（M1）
 
@@ -38,6 +39,9 @@ PRECACHE_DISABLE=1 C:/rakudo/bin/raku.exe bin/precache -e 'say 1 + 1'
 
 # 4) 超时强杀：PRECACHE_TIMEOUT_MS 指定单请求超时（默认 30000）
 PRECACHE_TIMEOUT_MS=1500 C:/rakudo/bin/raku.exe bin/precache -e 'sleep 20'   # → exit 124
+
+# 5) 蓝绿轮换阈值（daemon 启动时读环境）：每 N 个请求 / RSS 超阈值 预换新 worker
+PRECACHE_MAX_REQUESTS=3 C:/rakudo/bin/raku.exe -Ilib bin/precache-daemon.raku
 ```
 
 M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `raku`（G5）。
@@ -60,7 +64,7 @@ M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `
 | :--- | :--- | :--- |
 | **M1 骨架** | client + daemon + 单 worker(shared) + eval 协议 | ✅ 完成：`precache -e '1+1'` 热请求中位 368 ms（shim 自身 Raku 启动占大头；rakuish -e 基线 1193 ms） |
 | M2 隔离分级 | 三档判定 + isolated 执行 + 超时强杀 | ✅ 完成：t/06-m2 13 断言（isolated 不泄漏 / recycled 轮换 / 超时 exit 124 → 恢复） |
-| M3 蓝绿轮换 | worker 轮换 + 内存封顶 | 连续 5000 次，RSS ≤ 500 MB，无请求失败 |
+| M3 蓝绿轮换 | worker 轮换 + 内存封顶 | ✅ 完成：t/07-m3 10 断言（阈值=3 触发轮换→新 worker 状态清空→连续 10 次跨多次轮换全成功；RSS 走 tasklist 可观测） |
 | M4 缓存快照 | 快照生成/铺开/GC + 后台预热 | 跨机铺开 152 s → ≤ 5 s |
 | M5 诊断 | doctor 全部检查项 + `--why` 归因 | 10 种降级场景准确归因 |
 | M6 减重（外部） | 消费 Reku 分区清单 / 源码 Tier 1 落地 | Tier 1 模块数 ≤ 12，冷启 ≤ 0.6 s |

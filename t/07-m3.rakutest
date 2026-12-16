@@ -1,0 +1,72 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Proc;
+use JSON::Fast;
+
+# M3 端到端：蓝绿轮换（PRECACHE_MAX_REQUESTS=3 触发；RSS 观测走 tasklist）。
+
+ok rss-mb($*PID) > 0, "rss-mb(自己) > 0（实测 {rss-mb($*PID)} MB）";
+is rss-mb(999999), 0, 'rss-mb(不存在的 pid) → 0';
+
+my $tmp = $*TMPDIR.add("precache-m3-{$*PID}");
+$tmp.mkdir;
+%*ENV<PRECACHE_HOME> = $tmp.Str;
+%*ENV<PRECACHE_MAX_REQUESTS> = '3';
+
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+my $shim = $root.add('bin').add('precache').absolute.Str;
+
+sub shim-run(*@args --> List) {
+    my $p = run($exe, $shim, |@args, :out, :err);
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    ($p.exitcode, $out, $err)
+}
+
+END { try { $tmp.dir».unlink; $tmp.rmdir } }
+
+my $daemon = Proc::Async.new($exe, $daemon-script);
+my $done = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 20 { sleep 0.2 }
+ok runtime-file.e, 'daemon 写出 runtime.json';
+
+my $rt = from-json(runtime-file.slurp);
+ok rss-mb($rt<pid>.Int) > 0, "daemon RSS 可观测（{rss-mb($rt<pid>.Int)} MB）";
+
+# ---- 第 3 个请求后触发轮换：新 worker 没有旧 worker 的 $GLOBAL -----------------
+{
+    my ($c1) = shim-run('-e', '$GLOBAL::m3 = 5');
+    is $c1, 0, '请求1（served=1）exit 0';
+    my ($c2, $o2) = shim-run('-e', 'say $GLOBAL::m3');
+    is $o2.trim, '5', '请求2：还是同一个 worker（状态在）';
+    my ($c3, $o3) = shim-run('-e', 'say 1');
+    is $o3.trim, '1', '请求3（served=3 → 触发后台轮换）输出 1';
+    sleep 2.5;   # 等后台 pending worker 就绪
+    my ($c4, $o4) = shim-run('-e', 'say($GLOBAL::m3 // "fresh")');
+    is $c4, 0, '请求4（切换后）exit 0';
+    is $o4.trim, 'fresh', '翻车保护：轮换后是新 worker（$GLOBAL 没了）';
+}
+
+# ---- 连续多次请求跨多次轮换：无失败 -----------------------------------------
+{
+    my $all-ok = True;
+    my $msg = '';
+    for 1..10 -> $i {
+        my ($c, $o) = shim-run('-e', "say {$i} * 2");
+        if $c != 0 || $o.trim ne ($i * 2).Str {
+            $all-ok = False;
+            $msg = "第 $i 次: code=$c out='$o'";
+            last;
+        }
+    }
+    ok $all-ok, '连续 10 次求值跨多次轮换全部成功' ~ ($msg ?? "（$msg）" !! '');
+}
+
+$daemon.kill;
+sleep 0.5;
+
+done-testing;

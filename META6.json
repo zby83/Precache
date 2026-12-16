@@ -1,6 +1,6 @@
 {
   "name": "Precache",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
@@ -21,6 +21,7 @@
     "Precache::Isolation": "lib/Precache/Isolation.rakumod",
     "Precache::Paths": "lib/Precache/Paths.rakumod",
     "Precache::Proto": "lib/Precache/Proto.rakumod",
+    "Precache::Proc": "lib/Precache/Proc.rakumod",
     "Precache::Shim": "lib/Precache/Shim.rakumod"
   }
 }

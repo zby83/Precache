@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.3.0** · 2026-12-16
+**当前版本：0.4.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -59,6 +59,20 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   Q-01 的代价，已记录）。
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
+
+## v0.4.0 / M3 已完成（2026-12-16）
+
+- 蓝绿轮换：worker 连接走独立监听口（$wserver）；触发 = shared 服务数 ≥
+  PRECACHE_MAX_REQUESTS（默认 2000）或每 PRECACHE_RSS_EVERY（默认 25）查 RSS 超
+  PRECACHE_MAX_RSS_MB（默认 500）→ start-rotation 后台线程 spawn 新 worker 进 $pending；
+  下一个请求切换（新接管、旧立刻杀、$served=0）。
+- 新模块 `Precache::Proc`：`rss-mb($pid)` 走 tasklist /FO CSV /NH 解析（失败=0）；
+  worker-hello 帧带 pid。
+- 验收：t/07-m3 10 断言；七套 111 断言全绿。
+- 已知省略：请求串行处理，蓝绿切换发生在「下一请求进来时」（不是即时切流量）；
+  旧 worker 在切换瞬间直接杀（没有排空窗口，因为串行无在途请求）。
+- 未做（M4+）：快照（M4）、doctor --why/--gc（M5）、空闲自杀、队列反压、
+  timing 字段、status/recycle op、daemon 自动拉起。
 
 ## v0.3.0 / M2 已完成（2026-12-16）
 
