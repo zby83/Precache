@@ -1,0 +1,188 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Metrics;
+use Precache::Doctor;
+use Precache::Isolation;
+use JSON::Fast;
+
+# M5：doctor 全检查项 + --why 归因 + metrics.jsonl + daemon status op。
+# 验收线（设计 §13.1）：能对降级场景给出准确归因。
+# 调用约定：模块函数用 bare 名（is export 导入）；跨模块别名统一走全名
+# Precache::X::sym —— 短前缀形式（Metrics::append）在本 Rakudo 会落到
+# 不存在的 GLOBAL::Metrics 上，不写（raku-windows 坑）。
+
+my $tmp = $*TMPDIR.add("precache-m5-test-{$*PID}");
+$tmp.mkdir;
+END { try { $tmp.dir».unlink; $tmp.rmdir } }
+%*ENV<PRECACHE_HOME> = $tmp.Str;
+
+my $lib = $?FILE.IO.parent.parent.add('lib').absolute;
+my $doctor = $?FILE.IO.parent.parent.add('bin').add('precache-doctor.raku').absolute;
+my $daemon = $?FILE.IO.parent.parent.add('bin').add('precache-daemon.raku').absolute;
+my $shim   = $?FILE.IO.parent.parent.add('bin').add('precache').absolute;
+
+# --- Metrics 模块本体 ----------------------------------------------------------
+
+{
+    my $f = metrics-file;
+    nok $f.e, 'metrics.jsonl 初始不存在';
+    Precache::Metrics::append(%( op => 'eval', mode => 'shared', exit_code => 0, total_ms => 42, degraded => False ));
+    Precache::Metrics::append(%( op => 'eval', mode => 'shared', exit_code => 0, total_ms => 80, degraded => False ));
+    Precache::Metrics::append(%( op => 'degrade', reason => 'no_runtime', degraded => True ));
+    ok $f.e, 'append 后 metrics.jsonl 存在';
+    my @rows = Precache::Metrics::read;
+    is +@rows, 3, 'read 读回 3 行';
+    is @rows[0]<total_ms>, 42, '行内容正确（total_ms）';
+    is @rows[2]<reason>, 'no_runtime', '降级行带 reason';
+    ok @rows[2]<ts>.defined, 'append 自动补 ts';
+
+    my %sum = Precache::Metrics::summarize;
+    is %sum<count>, 3, 'summarize count=3';
+    is %sum<eval_count>, 2, 'summarize eval_count=2';
+    is %sum<degraded>, 1, 'summarize degraded=1';
+    is %sum<avg_ms>, 61, 'summarize avg=(42+80)/2=61';
+    is %sum<p95_ms>, 80, 'summarize p95=80';
+    is %sum<last_reason>, 'no_runtime', 'summarize last_reason';
+}
+
+# --- doctor check：无 daemon / 无 metrics -------------------------------------
+
+{
+    # 清掉前面块造的 metrics（隔离本块：只验证「无记录」输出）
+    metrics-file.unlink if metrics-file.e;
+    my @lines = Precache::Doctor::check;
+    ok +@lines > 0, 'check 有输出';
+    is (@lines.grep({ $_.contains('daemon') }).List).elems, 1, 'check 报 daemon 行';
+    is (@lines.grep({ $_.contains('not running') }).List).elems, 1, '无 daemon → not running';
+    is (@lines.grep({ $_.contains('metrics: 无记录') }).List).elems, 1, '无 metrics → 无记录提示';
+}
+
+# --- doctor --why：降级归因 ----------------------------------------------------
+
+{
+    # 造证据：两次 no_runtime 降级 + 一次超时 eval + 一次成功
+    Precache::Metrics::append(%( op => 'degrade', reason => 'no_runtime', degraded => True ));
+    Precache::Metrics::append(%( op => 'degrade', reason => 'unsupported_form', degraded => True ));
+    Precache::Metrics::append(%( op => 'eval', mode => 'shared', exit_code => 124, total_ms => 5000, degraded => True ));
+    Precache::Metrics::append(%( op => 'eval', mode => 'shared', exit_code => 0, total_ms => 60, degraded => False ));
+
+    my @lines = Precache::Doctor::why;
+    my $text = @lines.join("\n");
+    like $text, /'no_runtime'/, '--why 归因出 no_runtime';
+    like $text, /'unsupported_form'/, '--why 归因出 unsupported_form';
+    like $text, /'exit 124'/, '--why 点名超时（exit 124）';
+    like $text, /'daemon 没起' | '没起' /, '--why 给出修复建议（起 daemon）';
+
+    # 无降级 → 明说没有证据
+    my $tmp2 = $*TMPDIR.add("precache-m5b-{$*PID}");
+    $tmp2.mkdir;
+    %*ENV<PRECACHE_HOME> = $tmp2.Str;
+    my @clean = Precache::Doctor::why;
+    like @clean[0], /'没有 precache 运行记录' | '没法归因'/, '无记录 → 明说没法归因';
+    Precache::Metrics::append(%( op => 'eval', mode => 'shared', exit_code => 0, total_ms => 50, degraded => False ));
+    my @clean2 = Precache::Doctor::why;
+    like @clean2.join("\n"), /'加速正常'/, '全成功 → 无降级证据';
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+    try { $tmp2.dir».unlink; $tmp2.rmdir }
+}
+
+# --- doctor CLI 端到端 ---------------------------------------------------------
+
+{
+    # CLI 子进程继承本进程 %*ENV（PRECACHE_HOME 已设）：doctor --why 直跑归因证据
+    # 先造一条降级记录，验证 CLI --why 能归因出来
+    Precache::Metrics::append(%( op => 'degrade', reason => 'no_runtime', degraded => True ));
+    my $p = run($*EXECUTABLE, "-I$lib", $doctor, '--check', :out, :err);
+    my $out = $p.out.slurp ~ $p.err.slurp;
+    ok ($out.contains('home:') && $out.contains('daemon:')
+        && $out.contains('metrics:') && $out.contains('snapshots:')
+        && $out.contains('disk:')), 'CLI check 五段全出';
+    is $p.exitcode, 0, 'CLI check exit 0';
+
+    my $p2 = run($*EXECUTABLE, "-I$lib", $doctor, '--why', :out, :err);
+    my $out2 = $p2.out.slurp ~ $p2.err.slurp;
+    like $out2, /'no_runtime'/, 'CLI --why 归因';
+    is $p2.exitcode, 0, 'CLI --why exit 0';
+
+    my $p3 = run($*EXECUTABLE, "-I$lib", $doctor, '--gc', :out, :err);
+    my $out3 = $p3.out.slurp ~ $p3.err.slurp;
+    like $out3, /'没有要删的快照'/, 'CLI --gc 空仓输出';
+    is $p3.exitcode, 0, 'CLI --gc exit 0';
+}
+
+# --- daemon status op + eval 指标写入（真实 daemon）----------------------------
+
+{
+    my $daemon-home = $tmp.add('daemon-home');
+    $daemon-home.mkdir;
+    %*ENV<PRECACHE_HOME> = $daemon-home.Str;
+    # runtime-file / metrics-file 是按 PRECACHE_HOME 现算的：本块内重取引用
+    my $rt = runtime-file;
+    $rt.unlink if $rt.e;
+    metrics-file.unlink if metrics-file.e;
+
+    my $d = Proc::Async.new($*EXECUTABLE.Str, $daemon);
+    my $started = try $d.start;
+    my $up = 0;
+    if $started.defined {
+        for 1..50 {
+            if $rt.e {
+                my $j = try from-json($rt.slurp(:enc('utf8')));
+                if $j.defined && ($j<port> // Nil).defined {
+                    my $probe = try IO::Socket::INET.new(:host<127.0.0.1>, :port($j<port>.Int));
+                    if $probe.defined { try $probe.close; $up = 1; last }
+                }
+            }
+            sleep 0.2;
+        }
+    }
+    ok $up, '测试 daemon 起来了';
+
+    if $up {
+        my %info = from-json($rt.slurp(:enc('utf8')));
+        my $port = %info<port>.Int;
+
+        # shim 走一次真请求（shared 模式）
+        my $shim-home = $tmp.add('shim-home');
+        $shim-home.mkdir;
+        my $p = run($*EXECUTABLE, "-I$lib", $shim, '-e', 'say "m5-echo"', :out, :err);
+        is $p.out.slurp.trim, 'm5-echo', 'shim 经 daemon 输出正确';
+        is $p.exitcode, 0, 'shim exit 0';
+
+        # status op：新 socket 直连，发 status 帧
+        use Precache::Proto;
+        my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($port));
+        my $rd = FrameReader.new(sock => $sock);
+        $sock.write(encode-frame(%( op => 'status', id => 1 )));
+        my $f = $rd.next-frame;
+        ok $f.defined && ($f<op> // '') eq 'status', 'status op 有响应';
+        is ($f<pid> // 0), %info<pid>, 'status 带 pid（= runtime.json 的）';
+        ok ($f<uptime_s> // 0) >= 0, 'status 带 uptime_s';
+        ok ($f<metrics_count> // 0) >= 1, 'status 带 metrics_count（eval 已入账）';
+        try $sock.close;
+
+        # metrics.jsonl 记下了这次 eval
+        my @rows = Precache::Metrics::read;
+        my @evals = @rows.grep({ ($_<op> // '') eq 'eval' }).List;
+        ok +@evals >= 1, 'daemon 写了 eval 指标行';
+        is @evals[0]<mode>, 'shared', 'eval 行带 mode';
+        ok (@evals[0]<total_ms> // -1) >= 0, 'eval 行带 total_ms';
+
+        # shim 降级路径也写指标（PRECACHE_DISABLE=1 → disabled_by_env）
+        %*ENV<PRECACHE_DISABLE> = '1';
+        my $p2 = run($*EXECUTABLE, "-I$lib", $shim, '-e', 'say "direct"', :out, :err);
+        is $p2.out.slurp.trim, 'direct', '禁用后直跑输出正确';
+        %*ENV<PRECACHE_DISABLE> = Nil;
+        my @rows2 = Precache::Metrics::read;
+        my @degr = @rows2.grep({ ($_<reason> // '') eq 'disabled_by_env' }).List;
+        ok +@degr >= 1, 'shim 降级写了 disabled_by_env 指标行';
+    }
+
+    # 收尾：杀 daemon（别 await start promise）
+    try $d.kill if $started.defined;
+    sleep 1.0;
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+}
+
+done-testing;

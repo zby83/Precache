@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.5.0** · 2026-12-16
+**当前版本：0.6.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -59,6 +59,36 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   Q-01 的代价，已记录）。
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
+
+## v0.6.0 / M5 已完成（2026-12-16）
+
+- **Precache::Metrics**（新模块）：metrics.jsonl 追加写。append 自动补 ts，
+  `to-json(:!pretty)` 单行——pretty 多行 JSON 会把 jsonl 拆成花括号块逐行炸；
+  read 坏行跳过；summarize 给 count/eval_count/degraded/avg_ms/p95_ms/last_reason。
+  写失败静默吞（G5）。
+- **写侧**：shim 降级三处（disabled_by_env / unsupported_form / connect_failed 与
+  no_runtime）+ daemon 每个 eval 完成一行（op=eval, mode/exit_code/total_ms/degraded；
+  exit 124/70 计 degraded=true）。
+- **daemon status op**（§8.2）：pid / uptime_s / raku_version / worker(tier) /
+  pending / served / degraded / metrics_count / avg_ms / p95_ms。主循环直收，
+  不走 hello 握手。
+- **doctor 完整版**（`Precache::Doctor` 模块 + CLI）：
+  - check：home / daemon（running 带 pid/port/uptime/worker；runtime.json 残留 →
+    not running + 残留 pid/port）/ metrics 段（eval 数、降级率、avg、p95）/
+    snapshots（valid、files、KB、目录完整性）/ 版本漂移 WARN / disk 合计。
+  - --why：最近 20 条按 reason 计数归因 + 人话解释 + 修复建议；exit 124 超时单独
+    点名；无降级证据就明说「没有证据」（设计纪律：不许"可能有原因"）。
+  - --gc：复用 Snapshot gc（--keep= / --max-mb=）。
+- 验收：t/04 重写 6 断言；t/09-m5 40 断言（Metrics 本体 / check / --why 多原因 /
+  CLI 端到端 / 真 daemon + status op / eval 指标入账 / shim 降级指标）；
+  九套 176 断言全绿；raku-pm check ✓。
+- 真机实测（m5-live）：daemon 起 → 3 请求（461/8/9 ms）→ --check 全段正确；
+  杀 daemon → --check 报残留 pid/port；--why 按 2×/1× 归因 connect_failed /
+  no_runtime / disabled_by_env。
+- M5 踩坑（已录 raku-windows）：`to-json` 默认 pretty；`unit module` 的 our sub
+  全限定调用必须带 `&` 槽（`Pkg::sym` 不带 & 编译期落到 GLOBAL:: 报符号不存在，
+  bare 名 / `Pkg::<sym>` / `&::("Pkg::sym")` 三选一）；`%h.sort({%h{$^b}<=>$^a})`
+  的 $^a/$^b 是 Pair 不是键值。
 
 ## v0.5.0 / M4 已完成（2026-12-16）
 

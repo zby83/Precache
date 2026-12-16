@@ -1,11 +1,11 @@
 {
   "name": "Precache",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
   ],
-  "description": "Raku 程序通用加速层：常驻进程摊销每次启动的固定成本（client / daemon / worker + 隔离分级 + precomp 快照），任意 raku 脚本/模块依赖树均可接入",
+  "description": "Raku 程序通用加速层：常驻进程摊销每次启动的固定成本（client / daemon / worker + 隔离分级 + precomp 快照 + 诊断），任意 raku 脚本/模块依赖树均可接入",
   "license": "MIT",
   "raku": ">=2025.12",
   "bin": [
@@ -19,7 +19,9 @@
     "Test"
   ],
   "provides": {
+    "Precache::Doctor": "lib/Precache/Doctor.rakumod",
     "Precache::Isolation": "lib/Precache/Isolation.rakumod",
+    "Precache::Metrics": "lib/Precache/Metrics.rakumod",
     "Precache::Paths": "lib/Precache/Paths.rakumod",
     "Precache::Proto": "lib/Precache/Proto.rakumod",
     "Precache::Proc": "lib/Precache/Proc.rakumod",

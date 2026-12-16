@@ -1,0 +1,186 @@
+unit module Precache::Doctor;
+
+# doctor 诊断（设计文档 §6.6 / §7.6 / §10 / §13.1 M5）。
+#
+# 三个入口：
+#   check()   —— 全检查项盘点（daemon 状态 / 命中情况 / 快照一致性 / 版本漂移 / 磁盘）
+#   why()     —— 「为什么这次没加速」的确定归因（不许"可能有原因"）
+#   gc()      —— 复用 Snapshot 的 gc
+#
+# 归因是「确定」的：只报有证据的结论；没证据就明说「最近没有降级记录」。
+
+use Precache::Paths;
+use Precache::Snapshot;
+use Precache::Metrics;
+use Precache::Proto;
+use JSON::Fast;
+
+#| runtime.json 摘要（坏文件 → Nil）。
+my sub runtime-info() {
+    return Nil unless runtime-file.e;
+    my $j = try from-json(runtime-file.slurp(:enc('utf8')));
+    return Nil unless $j.defined && $j ~~ Associative;
+    $j;
+}
+
+#| daemon 是否活着（端口探测）；活着返回 runtime.json 内容，死了返回 Nil。
+my sub daemon-alive() {
+    my $info = runtime-info();
+    return Nil unless $info.defined && ($info<port> // Nil).defined;
+    my $probe = try IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    return Nil unless $probe.defined;
+    try $probe.close;
+    $info;
+}
+
+#| 走 status op 拿 daemon 实时状态；失败 → Nil（daemon 太老没有 status op）。
+my sub daemon-status() {
+    my $info = runtime-info();
+    return Nil unless $info.defined && ($info<port> // Nil).defined
+                   && ($info<token> // Nil).defined;
+    my $sock = try IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    return Nil unless $sock.defined;
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $f = $rd.next-frame;
+    return Nil unless $f.defined && ($f<op> // '') eq 'status';
+    $f;
+}
+
+#| 全检查项盘点 → 输出行 List（每行一条）。
+our sub check(--> List) is export {
+    my @out;
+    my $root = precache-root;
+    @out.push("home: {$root.Str}");
+
+    # --- daemon 状态 ---
+    my $info = runtime-info();
+    my $alive = daemon-alive();
+    if !$alive.defined {
+        if $info.defined {
+            # runtime.json 在但端口探测不过：残留文件（daemon 崩了/被杀）
+            @out.push("daemon: not running（runtime.json 残留 pid={$info<pid> // '?'} port={$info<port> // '?'}, 探测失败 → 客户端降级 L2 直跑；下次起 daemon 会重建）");
+        }
+        else {
+            @out.push('daemon: not running（无 runtime.json → 客户端降级 L2 直跑）');
+        }
+    }
+    else {
+        my %st = daemon-status();
+        my $age = '';
+        if %st.defined && %st.defined && (%st<uptime_s> // Nil).defined {
+            my $s = %st<uptime_s>.Int;
+            $age = $s < 90 ?? "{$s}s"
+                !! $s < 5400 ?? "{$s div 60}m{$s % 60}s"
+                !! "{$s div 3600}h{($s % 3600) div 60}m";
+        }
+        elsif ($alive<started_at> // Nil).defined {
+            my $dt = try DateTime.new($alive<started_at>.Str);
+            $age = $dt.defined ?? "{(time - $dt.posix).Int}s（按 started_at 估）" !! '';
+        }
+        my $w = %st.defined && %st<worker>.defined
+            ?? "worker pid={%st<worker><pid> // '?'}"
+            !! 'worker: 无（下次请求现起）';
+        @out.push("daemon: running pid={$alive<pid>} port={$alive<port>} up {$age}, {$w}");
+        @out.push('  pending: 有蓝绿新 worker 待接管')
+            if %st.defined && (%st<pending> // False);
+    }
+
+    # --- 命中情况（metrics.jsonl）---
+    my %sum = Precache::Metrics::summarize();
+    if %sum<count> == 0 {
+        @out.push('metrics: 无记录（还没跑过 precache 命令）');
+    }
+    else {
+        my $pct = %sum<eval_count> > 0
+            ?? sprintf('%.1f', %sum<degraded> / %sum<eval_count> * 100)
+            !! '0.0';
+        @out.push("metrics: eval {%sum<eval_count>} 次, 降级/异常 {%sum<degraded>} ({$pct}%), avg {%sum<avg_ms>}ms, p95 {%sum<p95_ms>}ms");
+    }
+
+    # --- 快照一致性 ---
+    my @snaps = Precache::Snapshot::list-snapshots();
+    @out.push("snapshots: {+@snaps} 个");
+    for @snaps -> $s {
+        my $dir = snapshots-dir.add($s<id>);
+        my $ok = $dir.add('manifest.json').e && $dir.add('precomp').d;
+        my $valid = ($s<validated> // False) ?? 'valid' !! 'unvalidated';
+        my $kb = (($s<size_bytes> // 0).Int div 1024);
+        @out.push("  · {$s<id>} {$valid}, {$s<file_count>} files, {$kb}KB" ~ ($ok ?? '' !! ' (目录不完整!)'));
+    }
+
+    # --- 版本漂移 ---
+    my $ver = Precache::Snapshot::raku-version();
+    for @snaps -> $s {
+        if ($s<raku_version> // '') ne $ver {
+            @out.push("WARN: 快照 {$s<id>} 由 raku {$s<raku_version>} 生成，当前 {$ver} —— 铺开会因版本键不匹配跳过");
+        }
+    }
+
+    # --- 磁盘占用 ---
+    my $total = 0;
+    $total += ($_<size_bytes> // 0).Int for @snaps;
+    @out.push("disk: 快照合计 {$total div 1024}KB（清理：precache-snapshot gc）");
+
+    @out.List;
+}
+
+#| --why：对最近一次「没加速」给确定归因。返回原因行 List。
+our sub why(--> List) is export {
+    my @rows = Precache::Metrics::read;
+    my @out;
+
+    # 最近 20 条里找降级证据
+    my @recent = @rows.tail(20).List;
+    my @degr = @recent.grep({ ($_<degraded> // False) ?? True !! False }).List;
+
+    if !+@degr {
+        if !+@rows {
+            @out.push('最近没有 precache 运行记录，没法归因。先跑一次 precache -e … 再看。');
+        }
+        else {
+            @out.push("最近 {+@rows} 条请求无降级 —— 加速正常，没有「为什么没加速」的证据。");
+        }
+        return @out.List;
+    }
+
+    # 计数最近的降级原因
+    my %by-reason;
+    for @degr -> $r {
+        my $k = ($r<reason> // 'unknown').Str;
+        %by-reason{$k} = (%by-reason{$k} // 0) + 1;
+    }
+    @out.push("最近降级 {+@degr} 次，按原因：");
+    my %REASONS = %(
+        no_runtime         => '无 runtime.json：daemon 没起 → L2 直跑（手动起：raku bin/precache-daemon.raku）',
+        connect_failed     => '连不上 daemon（端口失效/daemon 崩了）→ L2 直跑',
+        disabled_by_env    => 'PRECACHE_DISABLE=1 生效 → 强制直跑',
+        unsupported_form   => '命令形态不走加速（目前只接 -e，脚本/-I/-M 降级）',
+        daemon_not_running => '无 runtime.json：daemon 没起 → L2 直跑',
+        version_drift      => 'raku 版本变了，快照键不匹配 → 重建',
+    );
+    for %by-reason.sort({ $^b.value <=> $^a.value }) -> $p {
+        my $k = $p.key.Str;
+        my $n = $p.value.Int;
+        @out.push("  {$n}× {$k} —— {%REASONS{$k} // $k}");
+    }
+
+    # 超时单独点名（用户最关心的「这次还是慢」）
+    my @timeouts = @degr.grep({ ($_<exit_code> // 0).Int == 124 }).List;
+    @out.push("其中 {+@timeouts} 次是请求超时（exit 124，代码跑超 PRECACHE_TIMEOUT_MS）—— 不是没连上，是代码本身慢。")
+        if +@timeouts;
+
+    # 版本漂移的静态检查
+    my $ver = Precache::Snapshot::raku-version();
+    my @drift = Precache::Snapshot::list-snapshots().grep({ ($_<raku_version> // '') ne $ver }).List;
+    @out.push("另外：{+@drift} 个快照版本漂移（当前 raku {$ver}），恢复时会跳过。")
+        if +@drift;
+
+    @out.List;
+}
+
+#| --gc：复用 Snapshot 的 gc；返回被删 id 列表。
+our sub gc(:$keep = 3, :$max-mb = 100 --> List) is export {
+    Precache::Snapshot::gc-snapshots(keep => $keep.Int, max-mb => $max-mb.Int);
+}

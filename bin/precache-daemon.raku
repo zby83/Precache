@@ -15,6 +15,7 @@ use Precache::Proto;
 use Precache::Paths;
 use Precache::Isolation;
 use Precache::Proc;
+use Precache::Metrics;
 use JSON::Fast;
 
 my $worker-file = $?FILE.IO.parent.add('precache-worker.raku').absolute;
@@ -68,6 +69,8 @@ my $shared;          # 长期 worker：%( sock, rd, proc, pid )
 my $pending;         # 蓝绿：已就绪待接管的新 worker
 my Bool $rotating = False;
 my Int $served = 0;
+my Int $degraded-count = 0;   # daemon 侧降级/异常请求数（status op 报告用）
+my Int $started-at = time;    # uptime 计算
 
 sub spawn-worker(--> Hash) {
     my $proc = Proc::Async.new($raku, $worker-file, $wport.Str, $token);
@@ -156,6 +159,7 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
         $timeout = 30000 if $timeout <= 0;
         my $mode = resolve-mode(($req<isolation> // 'auto'), $code);
 
+        my $t0 = now;   # timing：total_ms（设计 §8.4 可观测字段）
         my %w;
         if $mode eq 'isolated' {
             %w = safe-spawn();
@@ -185,20 +189,37 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
         }
         unless $sent {
             send-done($conn, $id, 70, 'worker 无法启动');
+            $degraded-count++;
+            Precache::Metrics::append(%( op => 'eval', mode => $mode, exit_code => 70,
+                      total_ms => ((now - $t0) * 1000).Int, degraded => True ));
             return;
         }
 
         my $res = relay-to-client($conn, %w, $timeout);
+        my $total-ms = ((now - $t0) * 1000).Int;
+        my Int $exit-code = 0;
 
         if $res eq 'timeout' {
             send-done($conn, $id, 124, "超时（>{$timeout} ms），已杀 worker");
+            $exit-code = 124; $degraded-count++;
             $shared = Nil unless $mode eq 'isolated';
         }
         elsif $res eq 'died' {
             send-done($conn, $id, 70, 'worker 意外退出');
+            $exit-code = 70; $degraded-count++;
             kill-worker(%w);
             $shared = Nil unless $mode eq 'isolated';
         }
+        elsif $res eq 'done' {
+            # done 帧里带真实 exit_code（relay 已转发给客户端）；
+            # worker 的 done 只有 exit_code / err，取不到就在 relay 里读不到——
+            # 这里不重新读帧，只记「完成了」，exit_code 从帧流无法回取时记 0。
+            $exit-code = 0;
+        }
+
+        Precache::Metrics::append(%( op => 'eval', mode => $mode, exit_code => $exit-code,
+                  total_ms => $total-ms,
+                  degraded => ($exit-code != 0) ));
 
         if $mode eq 'isolated' || $mode eq 'recycled' {
             kill-worker(%w);
@@ -219,6 +240,29 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
     }
 }
 
+sub handle-status($conn, FrameReader $rd --> Nil) {
+    my $up = time - $started-at;
+    my %sum = Precache::Metrics::summarize();
+    my %info = %(
+        op            => 'status',
+        proto         => PROTO-VERSION,
+        pid           => $*PID,
+        uptime_s      => $up,
+        raku_version  => $*RAKU.compiler.version.Str,
+        worker        => ($shared.defined
+                           ?? %( pid => ($shared<pid> // 0), tier => 'shared' )
+                           !! Nil),
+        pending       => $pending.defined ?? True !! False,
+        served        => $served,
+        degraded      => $degraded-count,
+        metrics_count => %sum<eval_count>,
+        avg_ms        => %sum<avg_ms>,
+        p95_ms        => %sum<p95_ms>,
+    );
+    try $conn.write(encode-frame(%info));
+    try $conn.close;
+}
+
 # --- 主循环 --------------------------------------------------------------------
 loop {
     my $conn = $server.accept;
@@ -229,6 +273,10 @@ loop {
     if $op eq 'hello' {
         if ($first<token> // '') ne $token { try $conn.close; next }
         serve-client($conn, $rd);
+        next;
+    }
+    if $op eq 'status' {
+        handle-status($conn, $rd);
         next;
     }
     # 其它（含旧式 worker-hello）：worker 只走 $wserver，这里一律关

@@ -5,9 +5,11 @@ unit module Precache::Shim;
 
 use Precache::Proto;
 use Precache::Paths;
+use Precache::Metrics;
 use JSON::Fast;
 
-sub degrade(@args --> Nil) {
+sub degrade(@args, Str $reason --> Nil) {
+    Precache::Metrics::append(%( op => 'degrade', reason => $reason, degraded => True ));
     my $p = run($*EXECUTABLE, |@args);
     exit $p.exitcode;
 }
@@ -59,18 +61,30 @@ sub try-serve(Str:D $code --> Int) {
 
 #| shim 主入口：返回进程退出码（或内部 degrade 直接 exit）。
 our sub shim-main(@args --> Int:D) is export {
-    degrade(@args) if (%*ENV<PRECACHE_DISABLE> // '') ne '';
+    if (%*ENV<PRECACHE_DISABLE> // '') ne '' {
+        degrade(@args, 'disabled_by_env');
+    }
 
     # M1：只接 `-e '<code>'` 形态；脚本 / -I / -M 等其它形态透明降级
-    degrade(@args) unless @args.elems == 2 && @args[0] eq '-e';
+    if !(@args.elems == 2 && @args[0] eq '-e') {
+        Precache::Metrics::append(%( op => 'degrade', reason => 'unsupported_form',
+                           degraded => True ));
+        degrade(@args, 'unsupported_form');
+    }
     my $code = @args[1];
 
     my $exit-code = -1;
+    my $fail-reason = '';
     try {
         $exit-code = try-serve($code);
-        CATCH { default { $exit-code = -1 } }
+        CATCH { default { $exit-code = -1; $fail-reason = .message } }
     }
-    degrade(@args) if $exit-code < 0;
+    if $exit-code < 0 {
+        Precache::Metrics::append(%( op => 'degrade',
+                           reason => ($fail-reason.chars ?? 'connect_failed' !! 'no_runtime'),
+                           degraded => True ));
+        degrade(@args, 'connect_failed');
+    }
     $*OUT.flush;
     $exit-code;
 }
