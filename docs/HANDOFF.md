@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.7.0** · 2026-12-16
+**当前版本：0.8.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -59,6 +59,37 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   Q-01 的代价，已记录）。
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
+
+## v0.8.0 / M6 消费侧已完成（2026-12-16）
+
+- **`Precache::Preload`（新模块）**：`resolve()` 三源清单——
+  `PRECACHE_PRELOAD=Mod1,Mod2`（env）> 项目根 `precache.json` `preload:[...]`
+  （config）> `precache.json` `reach: {entry, mode, reku?}`（调
+  `reku reach <entry> <root> --mode=<mode> --json`，`reku` 路径：配置 >
+  `PRECACHE_REKU` > PATH 的 `reku`；超时 `PRECACHE_REACH_TIMEOUT_S` 默认 180s）。
+  返回 modules / source / fallback / reason / reach 摘要 / include
+  （`-I`：配置 `include` > 默认 cwd/lib，再加 `PRECACHE_INCLUDE`）。
+- **退化（§11.3）**：`confidence != certain` 或 reku 缺失/失败/输出非法 →
+  `fallback=True` + reason，modules 空（全量语义）；resolve 绝不 die。
+- **daemon**：启动解析一次 → 写 `preload.json`（`preload-file`，doctor 读）；
+  spawn-worker argv = `raku [-I<include>…] worker.raku <wport> <token> <preload-csv>`；
+  status op 带 `preload` 摘要；启动日志一行 preload。
+- **worker**：argv[2] CSV → 逐个 `require ::($m)`（失败不致命，G5）；
+  worker-hello 带 `preloaded` / `preload_failed`。
+- **doctor check**：preload 段（来源/模块数/reach 摘要/退化原因）；无
+  preload.json → 「preload: 无记录（daemon 未启动过）」。
+- 验收：t/11-preload 33 断言（单元 env/config/reach certain/reach
+  static-incomplete 退化/reku 失败退化/无配置 + 真 daemon e2e：worker 起时
+  require 落 marker、EVAL 里 `use` 可用、doctor/status 展示）；十一套
+  225 断言全绿；`raku-pm check Precache` ✓。
+- **未达成（外部依赖）**：验收线「Tier 1 模块数 ≤ 12，冷启 ≤ 0.6 s」= rakuish
+  源码重构（S-1..S-4），本版未动；实测 rakuish `-e '1+1'` 1.87–2.02 s、
+  `-e` 路径静态可达 ~80 模块（provides 100、CLI 可达 86）。M6 只落消费侧 +
+  Reku 清单产出方（Reku 1.4.0 `Reku::Reach` / `reku reach`）。
+- 实测坑：本版 Rakudo `Proc::Async.new(..., :cwd(...))` 不生效（子进程仍跟父
+  进程 cwd）→ t/11 e2e 用 env 两开关驱动；`[ %(...) ]` 会把 Hash 摊成多元素
+  （要 `[ (%(...),) ]`）——写 fake-reku 夹具踩过；Raku 字符类区间 `a..z`
+  不是 `a-z`。
 
 ## v0.7.0 / 小项清理已完成（2026-12-16）
 

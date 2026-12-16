@@ -53,7 +53,7 @@ my $shim   = $?FILE.IO.parent.parent.add('bin').add('precache').absolute;
     metrics-file.unlink if metrics-file.e;
     my @lines = Precache::Doctor::check;
     ok +@lines > 0, 'check 有输出';
-    is (@lines.grep({ $_.contains('daemon') }).List).elems, 1, 'check 报 daemon 行';
+    is (@lines.grep({ .starts-with('daemon:') }).List).elems, 1, 'check 报 daemon 行';
     is (@lines.grep({ $_.contains('not running') }).List).elems, 1, '无 daemon → not running';
     is (@lines.grep({ $_.contains('metrics: 无记录') }).List).elems, 1, '无 metrics → 无记录提示';
 }

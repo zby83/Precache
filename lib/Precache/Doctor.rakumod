@@ -87,6 +87,39 @@ our sub check(--> List) is export {
             if %st.defined && (%st<pending> // False);
     }
 
+    # --- 预加载（M6：消费 Reku 可达集清单，preload.json 由 daemon 启动时写）---
+    my $pf = preload-file();
+    if $pf.e {
+        my $st = try from-json($pf.slurp(:enc('utf8')));
+        if $st.defined && $st ~~ Hash {
+            my $src = ($st<source> // 'none').Str;
+            my $n = @($st<modules> // ()).elems;
+            my $reach = $st<reach>;
+            my $extra = '';
+            if $reach.defined && $reach ~~ Hash {
+                my $unres = @($reach<unresolved> // ()).elems;
+                $extra = ", 可达 {$reach<reachable>}/不可达 {$reach<unreachable>}"
+                       ~ ", confidence=" ~ ($reach<confidence> // '?')
+                       ~ ($unres ?? ", 未解析 {$unres} 条" !! '');
+            }
+            if ($st<fallback> // False) {
+                @out.push("preload: 已退化为全量（source={$src}{$extra}）—— {$st<reason> // '?'}");
+            }
+            elsif $src eq 'none' {
+                @out.push('preload: 无（未配置 precache.json / PRECACHE_PRELOAD）');
+            }
+            else {
+                @out.push("preload: {$n} 模块（source={$src}{$extra}）");
+            }
+        }
+        else {
+            @out.push('preload: preload.json 损坏（忽略；daemon 下次启动重写）');
+        }
+    }
+    else {
+        @out.push('preload: 无记录（daemon 未启动过）');
+    }
+
     # --- 命中情况（metrics.jsonl）---
     my %sum = Precache::Metrics::summarize();
     if %sum<count> == 0 {

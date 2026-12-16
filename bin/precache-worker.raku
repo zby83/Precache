@@ -1,8 +1,10 @@
 #!/usr/bin/env raku
 # precache-worker —— 真正干活的常驻 Rakudo 进程（设计文档 §6.3）。
 #
-# 用法（由 daemon 拉起）：precache-worker.raku <daemon端口> <token>
+# 用法（由 daemon 拉起）：precache-worker.raku <daemon端口> <token> [<预加载清单CSV>]
 # 连接 daemon → 发 worker-hello → 循环读请求帧 → 求值/执行 → chunk/done 帧回传。
+# 预加载（M6，设计 §11）：第三个参数是逗号分隔模块名，worker 起来先 require 一遍
+# （daemon 已按 -I 带上项目 lib）；失败不致命，计数随 worker-hello 回传。
 #
 # 两种请求：
 #   eval    { op: eval, code }                    → EVAL 求值（表达式/片段，捕获输出）
@@ -19,6 +21,19 @@ use JSON::Fast;
 
 my $port  = @*ARGS[0].Int;
 my $token = @*ARGS[1] // '';
+my $preload-csv = @*ARGS[2] // '';
+
+# M6 预加载：按 daemon 传来的清单 require；失败不致命（G5），随 worker-hello 回传。
+my @preloaded;
+my @preload-failed;
+for $preload-csv.split(',').map(*.trim).grep(*.chars) -> $m {
+    my $ok = True;
+    {
+        require ::($m);
+        CATCH { default { $ok = False } }
+    }
+    $ok ?? @preloaded.push($m) !! @preload-failed.push($m);
+}
 
 #| 输出捕获器：替身 $*OUT / $*ERR（say/print/put 都进缓冲）。
 class Capture {
@@ -47,6 +62,7 @@ sub run-script($sock, Int $id, Str:D $path, @args --> Int) {
 my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($port));
 $sock.write(encode-frame(%(
     op => 'worker-hello', token => $token, proto => PROTO-VERSION, pid => $*PID,
+    preloaded => @preloaded.List, preload_failed => @preload-failed.List,
 )));
 my $rd = FrameReader.new(sock => $sock);
 my Int $req-id = 0;

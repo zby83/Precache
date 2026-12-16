@@ -1,5 +1,38 @@
 # Changes
 
+## 0.8.0 - 2026-12-16
+
+- **M6（消费侧）：预加载管线 + 消费 Reku 可达集清单**（设计 §11；Reku 侧
+  `Reku::Reach` / `reku reach` 同步在 Reku 1.4.0 落地）：
+  - `Precache::Preload`（新模块）：`resolve()` 按优先级解析预加载清单——
+    `PRECACHE_PRELOAD=Mod1,Mod2`（source=env）> 项目根 `precache.json`
+    的 `preload: [...]`（source=config）> `precache.json` 的
+    `reach: {entry, mode, reku?}`（调 `reku reach <entry> <root> --mode=<mode>
+    --json`，source=reku-reach）。返回 modules / source / fallback / reason /
+    reach 摘要 / include（-I 目录：配置 `include` > 默认 cwd/lib，再加
+    `PRECACHE_INCLUDE`）。
+  - 退化口径（DESIGN §11.3）：`confidence != certain` 或 reku 缺失/失败/输出
+    非法 → `fallback=True` + reason（"Reku 数据置信度不足…→ 已退化为全量" /
+    "reku reach 失败…"），modules 为空（全量语义）；resolve 绝不 die。
+  - daemon：启动解析一次 → 写 `preload.json`（doctor 展示用）；
+    spawn-worker 传 `-I<include>…` + argv[2]=预加载 CSV；status op 带
+    `preload` 摘要（count/source/fallback/reason）；启动日志一行 preload。
+  - worker：argv[2] CSV → 逐个 `require ::($m)`（失败不致命，G5）；
+    worker-hello 带 `preloaded` / `preload_failed`。
+  - doctor check 加 preload 段：来源 / 模块数 / reach 摘要（可达/不可达/
+    confidence/未解析数）/ 退化原因；无 preload.json → 「无记录」。
+  - 验收：t/11-preload 33 断言（env/config/reach certain/reach
+    static-incomplete 退化/reku 失败退化/无配置 + 真 daemon 预加载 e2e：
+    worker 起时 require 落 marker、EVAL 里 use 可用、doctor/status 展示）；
+    十一套 225 断言全绿；raku-pm check ✓。
+  - **未达成/外部依赖**：验收线「Tier 1 模块数 ≤ 12，冷启 ≤ 0.6 s」属
+    rakuish 源码重构（S-1..S-4），本版未动；实测 rakuish -e 仍 ~1.9 s、
+    静态可达 ~80 模块。M6 本版只落「消费 Reku 分区清单」这一半。
+  - 实测坑：本版 Rakudo 的 `Proc::Async.new(..., :cwd(...))` 不生效（子进程
+    仍跟父进程 cwd）→ t/11 e2e 用 env 两开关（PRECACHE_PRELOAD +
+    PRECACHE_INCLUDE）驱动；`[ %(...) ]` 会把 Hash 摊成多元素（要
+    `[ (%(...),) ]`）。
+
 ## 0.7.0 - 2026-12-16
 
 - **小项清理（DESIGN 挂账六项清完）**：

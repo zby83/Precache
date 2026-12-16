@@ -16,6 +16,7 @@ use Precache::Paths;
 use Precache::Isolation;
 use Precache::Proc;
 use Precache::Metrics;
+use Precache::Preload;
 use JSON::Fast;
 
 my $worker-file = $?FILE.IO.parent.add('precache-worker.raku').absolute;
@@ -56,6 +57,27 @@ END {
 
 say "precache-daemon listening 127.0.0.1:$port pid=$*PID";
 
+# --- M6：预加载清单（消费 Reku 可达集清单，设计 §11）——启动解析一次 ---------
+# env PRECACHE_PRELOAD > precache.json preload > precache.json reach（调 reku）> 无。
+# 失败一律退化（resolve 不 die，异常也兜住）：预加载是加速手段，不能把启动搞挂。
+my %preload;
+try {
+    %preload = Precache::Preload::resolve();
+    CATCH {
+        default {
+            %preload = %( modules => (), source => 'none', fallback => False,
+                          reason => 'resolve 失败: ' ~ .message, reach => Nil,
+                          include => () );
+        }
+    }
+}
+my @preload-inc = @(%preload<include> // ()).map({ '-I' ~ $_ });
+my $preload-csv = @(%preload<modules> // ()).join(',');
+try { preload-file.spurt(to-json(%preload, :sorted-keys), :enc('utf8')) };
+say "precache-daemon: preload " ~ (@(%preload<modules> // ()).elems)
+  ~ " 模块（source={%preload<source> // 'none'}）"
+  ~ ((%preload<fallback> // False) ?? " [退化: {%preload<reason>}]" !! '');
+
 # --- 轮换阈值 / 空闲自杀 / 反压 -------------------------------------------------
 my Int $max-req = (%*ENV<PRECACHE_MAX_REQUESTS> // '2000').Int;
 $max-req = 2000 if $max-req <= 0;
@@ -83,7 +105,9 @@ my Int $started-at = time;    # uptime 计算
 my Int $last-request-at = time;   # 空闲自杀计时基准（任何连接都算活动）
 
 sub spawn-worker(--> Hash) {
-    my $proc = Proc::Async.new($raku, $worker-file, $wport.Str, $token);
+    # argv：raku [-I<include>...] worker.raku <wport> <token> <preload-csv>
+    my @argv = ($raku, |@preload-inc, $worker-file, $wport.Str, $token, $preload-csv);
+    my $proc = Proc::Async.new(|@argv);
     try $proc.start;
     loop {
         my $conn = $wserver.accept;
@@ -279,6 +303,10 @@ sub handle-status($conn, FrameReader $rd --> Nil) {
         metrics_count => %sum<eval_count>,
         avg_ms        => %sum<avg_ms>,
         p95_ms        => %sum<p95_ms>,
+        preload       => %( count    => @(%preload<modules> // ()).elems,
+                            source   => (%preload<source> // 'none'),
+                            fallback => (%preload<fallback> // False) ?? True !! False,
+                            reason   => (%preload<reason> // '').Str ),
     );
     try $conn.write(encode-frame(%info));
     try $conn.close;

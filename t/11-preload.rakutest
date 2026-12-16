@@ -1,0 +1,200 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Proto;
+use Precache::Preload;
+use Precache::Doctor;
+use JSON::Fast;
+
+# M6：消费 Reku 可达集清单 —— Precache::Preload 解析（env > config > reach）+ daemon 预加载 e2e。
+#   · 单元：PRECACHE_PRELOAD / precache.json preload / reach(confident→清单,
+#     static-incomplete→退化全量) / reku 失败→退化 / 无配置。
+#   · e2e：真 daemon（cwd=项目根）→ preload.json → worker 起时 require 预加载模块
+#     （注释里的 BEGIN 落 marker）→ EVAL 里 use 照常可用 → doctor / status op 展示。
+
+my $tmp = $*TMPDIR.add("precache-preload-{$*PID}");
+$tmp.mkdir;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.d;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! $c.unlink }
+    $d.rmdir;
+}
+END { try rm-tree($tmp); try { %*ENV<PRECACHE_HOME> = Nil } }
+
+# ---- 单元：来源优先级 ---------------------------------------------------------
+
+{
+    my $cwd = $tmp.add('unit');
+    $cwd.mkdir;
+
+    my %env = Precache::Preload::resolve($cwd,
+        env => %( PRECACHE_PRELOAD => 'Mod::A, Mod::B' ));
+    is %env<source>, 'env', 'PRECACHE_PRELOAD → source=env';
+    is-deeply @(%env<modules>).List, ('Mod::A', 'Mod::B'), 'env CSV 解析为模块列表';
+    ok !%env<fallback>, 'env 不退化';
+
+    my %none = Precache::Preload::resolve($cwd, env => %());
+    is %none<source>, 'none', '无配置 → source=none';
+    is @(%none<modules>).elems, 0, '无配置 → modules 空';
+
+    $cwd.add('lib').mkdir;
+    my %inc = Precache::Preload::resolve($cwd, env => %());
+    is @(%inc<include>).elems, 1, '默认 include = cwd/lib（存在时）';
+    like @(%inc<include>)[0], /'lib' $/, 'include 是 lib 目录绝对路径';
+
+    $cwd.add('precache.json').spurt('{"preload":["X::Y","Z::W"]}');
+    my %cfg = Precache::Preload::resolve($cwd, env => %());
+    is %cfg<source>, 'config', 'precache.json preload → source=config';
+    is-deeply @(%cfg<modules>).List, ('X::Y', 'Z::W'), 'preload 数组原样';
+
+    my %ov = Precache::Preload::resolve($cwd,
+        env => %( PRECACHE_PRELOAD => 'E::N' ));
+    is %ov<source>, 'env', 'env 覆盖 config';
+    $cwd.add('precache.json').unlink;
+}
+
+# ---- 单元：reach 清单消费（certain 用 / static-incomplete 退化）----------------
+
+{
+    my $cwd = $tmp.add('reach');
+    $cwd.mkdir;
+    $cwd.add('bin').mkdir;
+    $cwd.add('bin/app.raku').spurt("use Mod::A;\n");
+
+    my $certain = $cwd.add('fake-certain.raku');
+    $certain.spurt(q:to/SRC/);
+use JSON::Fast;
+say to-json(%( schema => 1, entrypoint => @*ARGS[1], mode => 'eval',
+  reachable_modules => ['Mod::A', 'Mod::B'],
+  unreachable_modules => ['Mod::C'],
+  confidence => 'certain', unresolved => [],
+  compile_time_effects => [], content_digest => 'ABC' ));
+SRC
+    my $incomplete = $cwd.add('fake-incomplete.raku');
+    $incomplete.spurt(q:to/SRC/);
+use JSON::Fast;
+say to-json(%( schema => 1, entrypoint => @*ARGS[1], mode => 'eval',
+  reachable_modules => ['Mod::A'], unreachable_modules => [],
+  confidence => 'static-incomplete',
+  unresolved => [ (%( file => 'lib/Mod/A.rakumod', line => 3,
+                     form => 'require ::($x)::Y' ),) ],
+  compile_time_effects => [] ));
+SRC
+    my sub with-reku(Str:D $reku --> Str) {
+        $cwd.add('precache.json').spurt(to-json(%(
+            reach => %( entry => 'bin/app.raku', mode => 'eval',
+                        reku => $reku ) )));
+        $cwd.add('precache.json').slurp;
+    }
+    my $fwd = sub ($p) { $p.absolute.Str.subst('\\', '/', :g) };
+
+    with-reku($fwd($certain));
+    my %ok = Precache::Preload::resolve($cwd, env => %());
+    is %ok<source>, 'reku-reach', 'reach certain → source=reku-reach';
+    is-deeply @(%ok<modules>).List, ('Mod::A', 'Mod::B'), 'confidence=certain → 用 reachable_modules';
+    ok !%ok<fallback>, 'certain 不退化';
+    is %ok<reach><reachable>, 2, 'reach 摘要：可达 2';
+    is %ok<reach><unreachable>, 1, 'reach 摘要：不可达 1';
+    is %ok<reach><confidence>, 'certain', 'reach 摘要：confidence';
+
+    with-reku($fwd($incomplete));
+    my %low = Precache::Preload::resolve($cwd, env => %());
+    ok %low<fallback>, 'static-incomplete → 退化';
+    is @(%low<modules>).elems, 0, '退化后不预加载（全量语义）';
+    like %low<reason>, /'置信度不足'/, '退化原因点名置信度不足';
+    is %low<reach><unresolved>, 1, 'reach 摘要：未解析 1 条';
+    is %low<reach><confidence>, 'static-incomplete', 'reach 摘要带 confidence';
+
+    with-reku($fwd($cwd.add('no-such-reku.raku')));
+    my %miss = Precache::Preload::resolve($cwd, env => %());
+    ok %miss<fallback>, 'reku 不存在 → 退化（不 die）';
+    like %miss<reason>, /'reku reach 失败'/, '退化原因含 reku 失败';
+
+    $cwd.add('precache.json').unlink;
+}
+
+# ---- e2e：daemon 按 precache.json 预加载（worker require 模块）-----------------
+
+{
+    my $home = $tmp.add('home');
+    $home.mkdir;
+    %*ENV<PRECACHE_HOME> = $home.Str;
+    my $rt = runtime-file;
+    $rt.unlink if $rt.e;
+    metrics-file.unlink if metrics-file.e;
+    preload-file.unlink if preload-file.e;
+
+    my $proj = $tmp.add('proj');
+    $proj.add('lib/App').mkdir;
+    $proj.add('lib/App/Preloaded.rakumod').spurt(q:to/SRC/);
+unit module App::Preloaded;
+BEGIN { spurt($?FILE.IO.parent.add('marker.txt'), 'loaded'); }
+our sub hi is export { 'preloaded-hi' }
+SRC
+    # Proc::Async 在这版 Rakudo 上不认 :cwd（实测子进程仍跟父进程 cwd），
+    # 所以 e2e 用 env 两个开关（PRECACHE_PRELOAD + PRECACHE_INCLUDE）驱动；
+    # precache.json 的 config 来源在单元段已覆盖。
+    %*ENV<PRECACHE_PRELOAD> = 'App::Preloaded';
+    %*ENV<PRECACHE_INCLUDE> = $proj.add('lib').absolute.Str;
+
+    my $lib = $?FILE.IO.parent.parent.add('lib').absolute;
+    my $daemon = $?FILE.IO.parent.parent.add('bin').add('precache-daemon.raku').absolute;
+    my $shim = $?FILE.IO.parent.parent.add('bin').add('precache').absolute;
+
+    my $d = Proc::Async.new($*EXECUTABLE.Str, $daemon);
+    my $started = try $d.start;
+    my $up = 0;
+    if $started.defined {
+        for 1..50 {
+            if $rt.e {
+                my $j = try from-json($rt.slurp(:enc('utf8')));
+                if $j.defined && ($j<port> // Nil).defined {
+                    my $probe = try IO::Socket::INET.new(:host<127.0.0.1>, :port($j<port>.Int));
+                    if $probe.defined { try $probe.close; $up = 1; last }
+                }
+            }
+            sleep 0.2;
+        }
+    }
+    ok $up, 'preload-daemon 起来';
+
+    if $up {
+        ok preload-file.e, 'daemon 启动写 preload.json';
+        my %st = from-json(preload-file.slurp(:enc('utf8')));
+        is %st<source>, 'env', 'preload.json source=env';
+        is-deeply @(%st<modules>).List, ('App::Preloaded',), 'preload.json modules 含 App::Preloaded';
+        ok @(%st<include>).first({ .contains('proj') }).defined,
+           'PRECACHE_INCLUDE 进 include（-I 传给 worker）';
+
+        # 第一次 eval 才拉 worker → worker 起来 require 预加载模块（BEGIN 落 marker）
+        my $marker = $proj.add('lib/App/marker.txt');
+        my $p = run($*EXECUTABLE, "-I$lib", $shim, '-e', 'say "preload-hit"', :out, :err);
+        is $p.out.slurp(:close).trim, 'preload-hit', 'daemon 下 eval 输出正确';
+        ok $marker.e, 'worker 预加载 App::Preloaded（BEGIN 落 marker）';
+
+        my $p2 = run($*EXECUTABLE, "-I$lib", $shim, '-e', 'use App::Preloaded; say hi()', :out, :err);
+        is $p2.out.slurp(:close).trim, 'preloaded-hi', 'EVAL 里 use 预加载模块可用';
+
+        my @lines = Precache::Doctor::check();
+        ok @lines.first({ .contains('preload: 1 模块') && .contains('source=env') }).defined,
+           'doctor check 显示 preload 段（1 模块 / source=env）';
+
+        my %info = from-json($rt.slurp(:enc('utf8')));
+        my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port(%info<port>.Int));
+        my $rd = FrameReader.new(sock => $sock);
+        $sock.write(encode-frame(%( op => 'status', id => 1 )));
+        my $f = $rd.next-frame;
+        ok $f.defined && $f<preload> ~~ Hash && ($f<preload><count> // -1) == 1,
+           'status op 带 preload 摘要（count=1）';
+        try $sock.close;
+    }
+
+    try $d.kill if $started.defined;
+    sleep 1;
+    %*ENV<PRECACHE_PRELOAD> = Nil;
+    %*ENV<PRECACHE_INCLUDE> = Nil;
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+}
+
+done-testing;
