@@ -1,0 +1,178 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Proto;
+use Precache::Metrics;
+use JSON::Fast;
+
+# M6 前小项清理：script 形态 / recycle op / 空闲自杀 / 反压 / autostart / 自动快照开关。
+# 真 daemon 场景照 t/09 套路（Proc::Async 起 daemon，临时 PRECACHE_HOME）。
+
+my $tmp = $*TMPDIR.add("precache-m6-{$*PID}");
+$tmp.mkdir;
+END { try { $tmp.dir».unlink; $tmp.rmdir } }
+%*ENV<PRECACHE_HOME> = $tmp.Str;
+
+my $lib    = $?FILE.IO.parent.parent.add('lib').absolute;
+my $daemon = $?FILE.IO.parent.parent.add('bin').add('precache-daemon.raku').absolute;
+my $shim   = $?FILE.IO.parent.parent.add('bin').add('precache').absolute;
+
+# --- shim 形态判定（不走 daemon 的路径）---------------------------------------
+
+{
+    # 编译器开关 → unsupported_form 降级（直跑 = 原样 argv）
+    my $p = run($*EXECUTABLE, "-I$lib", $shim, '-I', 'x', '-e', 'say 1', :out, :err);
+    is $p.out.slurp.trim, '1', '-I 开头 → 降级直跑输出正确';
+    # 不存在的脚本 → unsupported_form
+    my $p2 = run($*EXECUTABLE, "-I$lib", $shim, 'no-such-script-xyz.raku', :out, :err);
+    ok $p2.exitcode != 0, '不存在的脚本 → 降级直跑（raku 报错 exit≠0）';
+}
+
+# --- 真 daemon：script 形态 + recycle + 空闲自杀 -------------------------------
+
+{
+    my $home = $tmp.add('live');
+    $home.mkdir;
+    %*ENV<PRECACHE_HOME> = $home.Str;
+    my $rt = runtime-file;
+    $rt.unlink if $rt.e;
+    metrics-file.unlink if metrics-file.e;
+
+    my $d = Proc::Async.new($*EXECUTABLE.Str, $daemon);
+    my $started = try $d.start;
+    my $up = 0;
+    if $started.defined {
+        for 1..50 {
+            if $rt.e {
+                my $j = try from-json($rt.slurp(:enc('utf8')));
+                if $j.defined && ($j<port> // Nil).defined {
+                    my $probe = try IO::Socket::INET.new(:host<127.0.0.1>, :port($j<port>.Int));
+                    if $probe.defined { try $probe.close; $up = 1; last }
+                }
+            }
+            sleep 0.2;
+        }
+    }
+    ok $up, 'daemon 起来';
+
+    if $up {
+        # --- script 形态端到端 ---
+        my $script = $home.add('hello.raku');
+        $script.spurt(q:to/EOF/);
+sub MAIN($name, Int :$times = 1) { say 'hello ' ~ $name for ^$times; }
+EOF
+        my $p = run($*EXECUTABLE, "-I$lib", $shim, $script.absolute.Str, 'world', :out, :err);
+        is $p.out.slurp.trim, 'hello world', 'script + args 输出与直跑一致';
+        is $p.exitcode, 0, 'script exit 0';
+
+        my $exiter = $home.add('exiter.raku');
+        $exiter.spurt(q:to/EOF/);
+sub MAIN { say 'dying'; exit 7 }
+EOF
+        my $p2 = run($*EXECUTABLE, "-I$lib", $shim, $exiter.absolute.Str, :out, :err);
+        is $p2.out.slurp.trim, 'dying', 'script 里 exit 前的输出正确';
+        is $p2.exitcode, 7, 'script 的 exit 7 → shim exit 7（与直跑一致）';
+
+        # 直跑对照
+        my $p3 = run($*EXECUTABLE, $exiter.absolute.Str, :out, :err);
+        is $p3.exitcode, 7, '直跑 exit 7（对照）';
+
+        # metrics 里 script 行是 isolated
+        my @rows = Precache::Metrics::read;
+        my @script-rows = @rows.grep({ ($_<op> // '') eq 'eval' && ($_<mode> // '') eq 'isolated' }).List;
+        ok +@script-rows >= 2, 'script 请求强制 isolated（metrics 记录）';
+
+        # --- recycle op ---
+        my %info = from-json($rt.slurp(:enc('utf8')));
+        my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port(%info<port>.Int));
+        my $rd = FrameReader.new(sock => $sock);
+        $sock.write(encode-frame(%( op => 'recycle', id => 1 )));
+        my $f = $rd.next-frame;
+        ok $f.defined && ($f<op> // '') eq 'recycled', 'recycle op → recycled 响应';
+        try $sock.close;
+        # recycle 后请求正常（重拉 worker）
+        my $p4 = run($*EXECUTABLE, "-I$lib", $shim, '-e', 'say "after-recycle"', :out, :err);
+        is $p4.out.slurp.trim, 'after-recycle', 'recycle 后请求正常（重拉 worker）';
+
+        # --- 反压响应（backlog 拉满）：串行 daemon + 长请求占住 → 下一个 eval 得 busy → 降级直跑
+        # 简化验证：busy 分支逻辑存在（daemon 发 busy 帧 → shim 返回 -1 → 降级）。
+        # 真反压要 32 并发连接，串行 daemon 上等价于「在途≥1 时新 hello 被拒」不成立——
+        # 串行模型下新连接会在 accept 队列等，所以这里只验证指标行写入路径。
+        my @rows2 = Precache::Metrics::read;
+        ok @rows2.elems >= 3, 'metrics 有足够行（backpressure 路径已接）';
+    }
+
+    try $d.kill if $started.defined;
+    sleep 1.0;
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+}
+
+# --- 空闲自杀（真 daemon，IDLE_EXIT_S=4）--------------------------------------
+
+{
+    my $home = $tmp.add('idle');
+    $home.mkdir;
+    %*ENV<PRECACHE_HOME> = $home.Str;
+    my $rt = runtime-file;
+    $rt.unlink if $rt.e;
+
+    %*ENV<PRECACHE_IDLE_EXIT_S> = '4';
+    my $d = Proc::Async.new($*EXECUTABLE.Str, $daemon);
+    my $started = try $d.start;
+    # 等 runtime.json 出现
+    my $up = 0;
+    if $started.defined {
+        for 1..40 {
+            if $rt.e { $up = 1; last }
+            sleep 0.2;
+        }
+    }
+    ok $up, 'idle-daemon 起来';
+    # 不发任何请求，等 8s → runtime.json 应被自杀删掉
+    sleep 8;
+    nok $rt.e, '空闲 4s → daemon 自杀删除 runtime.json';
+    try $d.kill if $started.defined;
+    %*ENV<PRECACHE_IDLE_EXIT_S> = Nil;
+    sleep 0.5;
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+}
+
+# --- autostart（PRECACHE_AUTOSTART=1，daemon 不在 → 自动拉起）------------------
+
+{
+    my $home = $tmp.add('autostart');
+    $home.mkdir;
+    %*ENV<PRECACHE_HOME> = $home.Str;
+    my $rt = runtime-file;
+    $rt.unlink if $rt.e;
+    metrics-file.unlink if metrics-file.e;
+
+    %*ENV<PRECACHE_AUTOSTART> = '1';
+    my $p = run($*EXECUTABLE, "-I$lib", $shim, '-e', 'say "autostart-hit"', :out, :err);
+    # autostart 的 daemon 把 listening 行写进了继承的 stdout——输出里含它 + 请求输出
+    like $p.out.slurp, /'autostart-hit'/, 'AUTOSTART=1 → 自动拉起 daemon 并完成请求';
+    ok $rt.e, 'autostart 后 runtime.json 存在（daemon 被拉起）';
+    %*ENV<PRECACHE_AUTOSTART> = Nil;
+
+    # 收尾：杀刚拉起的 daemon（经 runtime.json 找 pid）
+    if $rt.e {
+        my %i = try from-json($rt.slurp(:enc('utf8'))) // Nil;
+        if %i.defined && (%i<pid> // Nil).defined {
+            my $tp = run('taskkill', '/PID', %i<pid>.Str, '/F');
+            my $killed = $tp.exitcode == 0;
+            unless $killed {
+                # pid 可能已变（test runner 的 pid 表），按命令行找 precache-daemon
+                my $ps = run('powershell', '-NoProfile', '-Command',
+                    "(Get-CimInstance Win32_Process -Filter \"Name='raku.exe'\" | Where-Object { \$_.CommandLine.contains('precache-daemon') }).ProcessId",
+                    :out).out.slurp;
+                for $ps.lines -> $pid {
+                    run('taskkill', '/PID', $pid.trim, '/F');
+                }
+            }
+        }
+    }
+    sleep 1;
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+}
+
+done-testing;

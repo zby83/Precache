@@ -1,5 +1,30 @@
 # Changes
 
+## 0.7.0 - 2026-12-16
+
+- **小项清理（DESIGN 挂账六项清完）**：
+  - daemon 主循环重写：accept 线程 + Channel（supervisor 阻塞 accept，主线程 poll）。
+  - 空闲自杀（§6.2）：PRECACHE_IDLE_EXIT_S（默认 1800s，0 = 关）；空闲达阈值 →
+    杀 worker → 删 runtime.json → exit 0。**踩坑**：退出路径上 close listener 会
+    挂死（supervisor 线程还阻塞在 accept，Windows 上 close 不唤醒）→ 直接 exit 0
+    硬退，不 close；打点实测 8s（5s 阈值）退干净、runtime.json 删除。
+  - 队列反压（§7.3）：在途连接数 ≥ PRECACHE_BACKLOG_MAX（默认 32）→ busy 帧
+    快速拒绝，shim 收 busy → 降级直跑；metrics 记 backpressure 行。
+  - recycle op（§8.2）：杀 shared worker → recycled 响应（带被杀 pid），
+    下一请求重拉；metrics 记 recycle 行。
+  - precache script 形态：shim 接 `<script> [args…]`（存在且扩展名合法才走，
+    否则降级）；daemon 收 script op 强制 isolated（脚本顶层/MAIN 必污染）；
+    worker 用子进程 spawn `raku <script> args` 回传 stdout/stderr/exit。
+    **踩坑**：worker 进程内 EVALFILE/require 跑带 MAIN 的脚本，脚本里的 exit
+    直接杀 worker 进程（不被 CATCH 挡），MAIN 也可能不触发——子进程 spawn 是
+    唯一与直跑一致的路径。实测 exit 7 与直跑逐位一致。
+  - shim autostart：PRECACHE_AUTOSTART=1 时 daemon 没起 → Proc::Async 脱手拉起 +
+    sleep 2 重试一次；默认关（弹窗坑未修前不敢默认开）。
+  - daemon 空闲自动快照（§7.5 T3/T4 简化版）：PRECACHE_AUTO_SNAPSHOT=1 时空闲
+    60s 给 daemon 启动目录的 .precomp 打快照（source=auto-idle，已存在则跳过）。
+  - 验收：t/10-cleanup 16 断言（形态降级 / script 端到端 + exit 一致 /
+    recycle / 空闲自杀 / autostart）；十套 192 断言全绿；raku-pm check ✓。
+
 ## 0.6.0 - 2026-12-16
 
 - **M5 诊断**：

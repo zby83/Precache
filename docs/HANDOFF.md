@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.6.0** · 2026-12-16
+**当前版本：0.7.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -59,6 +59,29 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   Q-01 的代价，已记录）。
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
+
+## v0.7.0 / 小项清理已完成（2026-12-16）
+
+- daemon 主循环重写：accept 线程 + Channel（supervisor 阻塞 accept、主线程 poll +
+  sleep 1 空转）。
+- 空闲自杀：PRECACHE_IDLE_EXIT_S（默认 1800s，0 关）→ 达阈值杀 worker / 删
+  runtime.json / exit 0。**坑**：退出路径 close listener 挂死（supervisor 还阻塞
+  accept，close 不唤醒）→ 修复 = 不 close，直接 exit 0；打点验证 8s（5s 阈值）退净。
+- 队列反压：在途连接 ≥ PRECACHE_BACKLOG_MAX（默认 32）→ busy 帧 → shim 降级直跑。
+- recycle op：杀 shared worker → recycled 响应 → 下请求重拉。
+- script 形态（precache <script> [args]）：shim 判文件存在 + 扩展名（raku/rakumod/
+  pm6/p6/pl6/t）才接，否则降级；daemon 强制 isolated；worker 子进程 spawn
+  `raku <script> args` 回传。**坑**：worker 内 EVALFILE/require 跑带 MAIN 的脚本，
+  脚本 exit 直接杀 worker（CATCH 挡不住），MAIN 可能不触发——子进程 spawn 是唯一
+  与直跑一致路径（实测 exit 7 一致）。
+- shim autostart：PRECACHE_AUTOSTART=1（默认关）→ daemon 没起时 Proc::Async 脱手
+  拉起 + sleep 2 重试一次。
+- daemon 空闲自动快照：PRECACHE_AUTO_SNAPSHOT=1（默认关）→ 空闲 60s 给启动目录
+  .precomp 打快照（source=auto-idle，已存在跳过）。
+- 验收：t/10-cleanup 16 断言；十套 192 断言全绿；raku-pm check ✓。
+- 交接注意：autostart 的 daemon stdout 会混进 shim 输出（listening 行），测试断言
+  用 like 全文匹配；test 清理 daemon 优先 runtime.json pid，失败再用 PowerShell
+  按命令行找 precache-daemon 补杀。
 
 ## v0.6.0 / M5 已完成（2026-12-16）
 

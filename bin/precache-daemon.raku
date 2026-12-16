@@ -56,11 +56,20 @@ END {
 
 say "precache-daemon listening 127.0.0.1:$port pid=$*PID";
 
-# --- 轮换阈值 -----------------------------------------------------------------
+# --- 轮换阈值 / 空闲自杀 / 反压 -------------------------------------------------
 my Int $max-req = (%*ENV<PRECACHE_MAX_REQUESTS> // '2000').Int;
 $max-req = 2000 if $max-req <= 0;
 my Int $max-rss = (%*ENV<PRECACHE_MAX_RSS_MB> // '500').Int;
 my Int $rss-every = (%*ENV<PRECACHE_RSS_EVERY> // '25').Int;
+
+# 空闲自杀（§6.2）：默认 30 分钟无请求自动退出；0 = 关。
+my Int $idle-exit-s = (%*ENV<PRECACHE_IDLE_EXIT_S> // '1800').Int;
+$idle-exit-s = 0 if $idle-exit-s < 0;
+# 队列反压（§7.3）：正在服务的连接数（串行模型下即"队列长度"）超过则拒绝。
+my Int $backlog-max = (%*ENV<PRECACHE_BACKLOG_MAX> // '32').Int;
+$backlog-max = 32 if $backlog-max <= 0;
+# 自动快照（§7.5 T3/T4 简化版）：空闲期把 cwd 的 .precomp 打快照；0 = 关。
+my Int $auto-snapshot = (%*ENV<PRECACHE_AUTO_SNAPSHOT> // '0').Int;
 
 my Lock $spawn-lock .= new;
 my Lock $state-lock .= new;
@@ -71,6 +80,7 @@ my Bool $rotating = False;
 my Int $served = 0;
 my Int $degraded-count = 0;   # daemon 侧降级/异常请求数（status op 报告用）
 my Int $started-at = time;    # uptime 计算
+my Int $last-request-at = time;   # 空闲自杀计时基准（任何连接都算活动）
 
 sub spawn-worker(--> Hash) {
     my $proc = Proc::Async.new($raku, $worker-file, $wport.Str, $token);
@@ -139,6 +149,8 @@ sub start-rotation(--> Nil) {
     });
 }
 
+my Int $in-flight = 0;    # 正在服务的连接数（串行模型 ≈ 队列长度）
+
 sub serve-client($conn, FrameReader $rd --> Nil) {
     $conn.write(encode-frame(%( op => 'ack', proto => PROTO-VERSION )));
     loop {
@@ -149,7 +161,7 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
             $conn.write(encode-frame(%( op => 'pong', id => ($req<id> // 0) )));
             next;
         }
-        unless $op eq 'eval' {
+        unless $op eq 'eval' | 'script' {
             send-done($conn, ($req<id> // 0), 2, "未知 op: $op");
             return;
         }
@@ -157,7 +169,11 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
         my $code = $req<code> // '';
         my $timeout = ($req<timeout_ms> // 30000).Int;
         $timeout = 30000 if $timeout <= 0;
-        my $mode = resolve-mode(($req<isolation> // 'auto'), $code);
+        # script 请求（precache <file> args）：脚本顶层/MAIN 必然污染 worker
+        # （MAIN 注册、exit 杀进程），一律强制 isolated（§7.1 保守优先）。
+        my $mode = $op eq 'script'
+            ?? 'isolated'
+            !! resolve-mode(($req<isolation> // 'auto'), $code);
 
         my $t0 = now;   # timing：total_ms（设计 §8.4 可观测字段）
         my %w;
@@ -177,7 +193,12 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
             %w = $shared;
         }
 
-        my $payload = encode-frame(%( op => 'eval', id => $id, code => $code, timeout_ms => $timeout ));
+        my $payload = $op eq 'script'
+            ?? encode-frame(%( op => 'script', id => $id,
+                               script => ($req<script> // ''),
+                               script_args => ($req<script_args> // []),
+                               timeout_ms => $timeout ))
+            !! encode-frame(%( op => 'eval', id => $id, code => $code, timeout_ms => $timeout ));
         my Bool $sent = False;
         for 1..2 -> $attempt {
             my $okw = try { %w<sock>.write($payload); True } // False;
@@ -263,22 +284,121 @@ sub handle-status($conn, FrameReader $rd --> Nil) {
     try $conn.close;
 }
 
-# --- 主循环 --------------------------------------------------------------------
-loop {
-    my $conn = $server.accept;
-    my $rd = FrameReader.new(sock => $conn);
-    my $first = $rd.next-frame;
-    unless $first.defined { try $conn.close; next }
-    my $op = $first<op> // '';
-    if $op eq 'hello' {
-        if ($first<token> // '') ne $token { try $conn.close; next }
-        serve-client($conn, $rd);
-        next;
-    }
-    if $op eq 'status' {
-        handle-status($conn, $rd);
-        next;
-    }
-    # 其它（含旧式 worker-hello）：worker 只走 $wserver，这里一律关
+#| recycle op（§8.2）：手动杀掉 shared worker，下一个请求重拉（省内存/救状态污染）。
+sub handle-recycle($conn --> Nil) {
+    my $old;
+    $state-lock.protect: {
+        $old = $shared;
+        $shared = Nil;
+    };
+    kill-worker($old) if $old.defined;
+    Precache::Metrics::append(%( op => 'recycle', degraded => False ));
+    try $conn.write(encode-frame(%( op => 'recycled', pid => ($old<pid> // 0) )));
     try $conn.close;
 }
+
+#| 空闲自动快照（§7.5 T3/T4 简化版）：给 $cwd（daemon 启动目录）的 .precomp 打快照。
+my $auto-snap-thread-done = False;
+sub auto-snapshot-once(--> Nil) {
+    return if $auto-snap-thread-done;
+    $auto-snap-thread-done = True;
+    my $dir = $*CWD.absolute.IO;
+    return unless "$dir/lib/.precomp".IO.d || "$dir/.precomp".IO.d;
+    my $id = Precache::Snapshot::snapshot-id($dir);
+    my $dest = Precache::Paths::snapshots-dir.add($id);
+    return if $dest.d;   # 已有 → 不重复
+    try {
+        my %m = Precache::Snapshot::create-snapshot($dir, :source<auto-idle>);
+        say "precache-daemon: 空闲自动快照 {$id}（{%m<file_count>} files）";
+        CATCH { default { Nil } }
+    }
+}
+
+# --- 主循环（supervision + Channel，空闲自杀 / 反压） -----------------------------
+
+# accept 线程把连接推进 Channel；主线程消费。空闲期（Channel 空）触发自杀/自动快照。
+my $conn-chan = Channel.new;
+
+my $supervisor = Thread.start({
+    loop {
+        my $conn = try $server.accept;
+        last unless $conn.defined;
+        $conn-chan.send($conn);
+    }
+    $conn-chan.close;   # accept 结束（daemon 退出）→ 关渠道让消费者收尾
+});
+
+my Bool $idle-snapshot-done = False;
+
+loop {
+    my Int $wait = $idle-exit-s > 0 ?? $idle-exit-s !! 30;
+    my $conn = $conn-chan.poll;
+    if $conn.defined {
+        $last-request-at = time;
+        $idle-snapshot-done = False;
+        my $rd = FrameReader.new(sock => $conn);
+        my $first = $rd.next-frame;
+        unless $first.defined { try $conn.close; next }
+        my $op = $first<op> // '';
+        if $op eq 'hello' {
+            if ($first<token> // '') ne $token { try $conn.close; next }
+            # 反压（§7.3）：在途连接超限 → 快速拒绝，客户端降级直跑
+            if $in-flight >= $backlog-max {
+                $degraded-count++;
+                Precache::Metrics::append(%( op => 'backpressure',
+                    degraded => True, reason => 'backlog_full' ));
+                try $conn.write(encode-frame(%( op => 'busy', retry_ms => 100 )));
+                try $conn.close;
+                next;
+            }
+            $in-flight++;
+            serve-client($conn, $rd);
+            $in-flight--;
+            next;
+        }
+        if $op eq 'status' {
+            handle-status($conn, $rd);
+            next;
+        }
+        if $op eq 'recycle' {
+            handle-recycle($conn);
+            next;
+        }
+        # 其它（含旧式 worker-hello）：worker 只走 $wserver，这里一律关
+        try $conn.close;
+        next;
+    }
+
+    # --- Channel 空：空闲处理 ---
+    if $idle-exit-s > 0 && (time - $last-request-at) >= $idle-exit-s {
+        say "precache-daemon: 空闲 {$idle-exit-s}s，自杀退出（pid $*PID）";
+        $*OUT.flush;
+        # 不 close listener（close 在有线程阻塞 accept 时会挂死，实测）；
+        # supervisor 线程留给 exit 硬退带走。
+        # 先杀 worker 再 exit（exit 0 是硬退出，不跑 END 之后的代码；
+        # worker 挂着会成为孤儿进程）
+        $state-lock.protect: {
+            kill-worker($shared) if $shared.defined;
+            kill-worker($pending) if $pending.defined;
+            $shared = Nil; $pending = Nil;
+        };
+        try runtime-file.unlink if runtime-file.e;
+        # 直接 exit：阻塞在 accept 上的 supervisor 线程不挡进程退出（exit 是硬退出）
+        exit 0;
+    }
+    # 空闲 60s 后触发一次自动快照（只空闲期做一次；开关开才有）
+    if $auto-snapshot && !$idle-snapshot-done && (time - $last-request-at) >= 60 {
+        $idle-snapshot-done = True;
+        auto-snapshot-once();
+    }
+    sleep 1;
+}
+
+# 收尾：杀 worker（自杀 / accept 线程终结路径都会走到）
+$state-lock.protect: {
+    kill-worker($shared) if $shared.defined;
+    kill-worker($pending) if $pending.defined;
+    $shared = Nil; $pending = Nil;
+};
+try runtime-file.unlink if runtime-file.e;
+say "precache-daemon exited pid=$*PID";
