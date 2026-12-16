@@ -75,6 +75,10 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   "validated 后第一次成功运行才置真"（现在 create 即 validated=True）。
 - 实测小坑：`$*VM.osname` 在这里是 "mswin32" 不是 "win"——已归一；
   `<[0-9a-f]>` 在 Raku 正则要写 `<[0..9 a..f]>`；IO::Path 无 rmtree 自写 rm-rf。
+- **弹窗坑（2026-12-16 用户反馈）**：无控制台父进程（Hermes 网关/桌面后台）起
+  raku.exe 会闪黑窗口；跑测试一轮几十个子进程 = 弹窗雨。产品里 daemon spawn
+  worker、rss-mb 的 tasklist 同理。缓解思路：python subprocess 走
+  creationflags=CREATE_NO_WINDOW / wscript 包裹 / 合并进程；尚未实现。
 
 ## v0.4.0 / M3 已完成（2026-12-16）
 
