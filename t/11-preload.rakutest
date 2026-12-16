@@ -114,6 +114,27 @@ SRC
     $cwd.add('precache.json').unlink;
 }
 
+# ---- 回归（0.8.1）：doctor 对 reach.unresolved=0 不得误报「未解析 1 条」-------
+{
+    my $home = $tmp.add('home-reach0');
+    $home.mkdir;
+    %*ENV<PRECACHE_HOME> = $home.Str;
+    preload-file.spurt(to-json(%(
+        source   => 'reku-reach',
+        fallback => False,
+        reason   => '',
+        modules  => ['App::Preloaded'],
+        include  => (),
+        reach    => %( entrypoint => 'lib/App.rakumod', mode => 'eval',
+                       reachable => 1, unreachable => 0, confidence => 'certain',
+                       unresolved => 0, digest => 'X' ),
+    )), :enc('utf8'));
+    my @lines = Precache::Doctor::check();
+    ok @lines.first({ .contains('preload: 1 模块') && !.contains('未解析') }).defined,
+       'doctor reach 摘要：unresolved=0 不误报「未解析 1 条」';
+    %*ENV<PRECACHE_HOME> = $tmp.Str;
+}
+
 # ---- e2e：daemon 按 precache.json 预加载（worker require 模块）-----------------
 
 {

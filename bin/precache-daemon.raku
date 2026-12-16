@@ -419,7 +419,11 @@ loop {
         $idle-snapshot-done = True;
         auto-snapshot-once();
     }
-    sleep 1;
+    # 0.8.1：主循环空转从 sleep 1 改为 sleep 0.05 —— 旧值让每个新请求平均多等
+    # ~0.5-1s（accept 线程把连接送进 Channel，主线程还在睡），warm 端到端被拖到
+    # ~1.0s；50ms 粒度既能让热请求贴近 0 等待，又几乎不占 CPU（idle/自动快照检查
+    # 仍每轮都做）。
+    sleep 0.05;
 }
 
 # 收尾：杀 worker（自杀 / accept 线程终结路径都会走到）

@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.8.0** · 2026-12-16
+**当前版本：0.8.1** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -60,7 +60,15 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
 
-## v0.8.0 / M6 消费侧已完成（2026-12-16）
+## v0.8.1 / 集成实测修复（2026-12-16）
+
+- doctor preload 摘要 `reach.unresolved=0` 被 `@(0).elems` 数成 1 条误报 → 改为
+  区分 Positional / 数值；t/11 加回归断言（Rakuish 1.34.0 / Reku 集成实测发现）。
+- daemon 主循环空转 `sleep 1` → `sleep 0.05`：消除新请求平均 0.5–1 s 的唤醒延迟，
+  `t/05` warm 单次中位 1018 ms → 388 ms。
+- 验收：Precache 全 11 套 226 断言全绿。
+
+## M6 消费侧（v0.8.0，现随 0.8.1 发版；2026-12-16）
 
 - **`Precache::Preload`（新模块）**：`resolve()` 三源清单——
   `PRECACHE_PRELOAD=Mod1,Mod2`（env）> 项目根 `precache.json` `preload:[...]`
@@ -88,7 +96,7 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   Reku 清单产出方（Reku 1.4.0 `Reku::Reach` / `reku reach`）。
 - **已发版 zef（2026-12-16）**：`raku-pm check Precache` ✓ → `publish Precache
   --remote --dry` 预检 → `publish Precache --remote` 成功（服务端 success true，
-  上传到 42.zef.pm）；`42.zef.pm` 索引可见 `Precache:ver<0.8.0>:auth<zef:skyter10086>`。
+  上传到 42.zef.pm）；`42.zef.pm` 索引可见 `Precache:ver<0.8.1>:auth<zef:skyter10086>`。
 - 实测坑：本版 Rakudo `Proc::Async.new(..., :cwd(...))` 不生效（子进程仍跟父
   进程 cwd）→ t/11 e2e 用 env 两开关驱动；`[ %(...) ]` 会把 Hash 摊成多元素
   （要 `[ (%(...),) ]`）——写 fake-reku 夹具踩过；Raku 字符类区间 `a..z`

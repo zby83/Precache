@@ -97,7 +97,10 @@ our sub check(--> List) is export {
             my $reach = $st<reach>;
             my $extra = '';
             if $reach.defined && $reach ~~ Hash {
-                my $unres = @($reach<unresolved> // ()).elems;
+                # 0.8.1：reku-reach 的 reach.unresolved 是条数（数值），旧代码
+                # `@(0).elems` 会把标量 0 数成 1 → doctor 误报「未解析 1 条」。
+                my $u = $reach<unresolved>;
+                my $unres = $u ~~ Positional ?? $u.elems !! ($u // 0).Int;
                 $extra = ", 可达 {$reach<reachable>}/不可达 {$reach<unreachable>}"
                        ~ ", confidence=" ~ ($reach<confidence> // '?')
                        ~ ($unres ?? ", 未解析 {$unres} 条" !! '');
