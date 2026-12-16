@@ -1,5 +1,22 @@
 # Changes
 
+## 0.5.0 - 2026-12-16
+
+- **M4 缓存快照**：
+  - 新模块 `Precache::Snapshot`：内容摘要（源文件集合排序 + sha1）、路径键（os + 绝对路径哈希）、
+    快照 ID `v<ver>_<digest8>_<path-key>`；`create-snapshot` 镜像所有 `.precomp` 目录
+    （含 manifest：schema/raku_version/moar_version/path_key/project/content_set_digest/
+    created_at/file_count/size_bytes/dirs/source/validated/last_hit_at）；
+    `restore-snapshot` 三键全匹配才铺开（内容变了 → False，不铺错版本）；
+    `list-snapshots`；`gc-snapshots(:keep, :max-mb)`（留最近 N 个 + 每版本至少 1 个）；
+    `rm-rf`（IO::Path 没有 rmtree）。
+  - 新 CLI `bin/precache-snapshot`（无扩展名，raku-pm check 要求 bin 声明与文件名一致）：
+    create / restore / list / gc（--keep= / --max-mb=）。
+  - META6：bin 加 precache-snapshot，provides 加 Precache::Snapshot。
+  - 验收：t/08-snapshot 24 断言（摘要/id/镜像/恢复往返/源变不匹配/list/gc）；
+    八套 135 断言全绿。
+  - 未做：后台预热接 daemon（§7.5 T3/T4 的自动快照）、真实 152 s 重建的 ≤5 s 实测。
+
 ## 0.4.0 - 2026-12-16
 
 - **M3 蓝绿轮换**：

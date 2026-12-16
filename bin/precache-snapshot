@@ -1,0 +1,77 @@
+#!/usr/bin/env raku
+# precache-snapshot —— precomp 快照管理（设计文档 §6.5 / §7.5，M4）。
+#
+# 用法：
+#   precache-snapshot create  [项目目录]            生成快照（镜像 .precomp 到 ~/.precache/snapshots/）
+#   precache-snapshot restore [项目目录]            铺开：内容摘要 + 路径键 + 版本 全匹配才恢复
+#   precache-snapshot list                          列出快照
+#   precache-snapshot gc      [--keep=N] [--max-mb=N]  清理（留最近 N 个 + 每版本 1 个）
+#
+# 环境：PRECACHE_HOME 可覆盖快照根（测试隔离）。
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use Precache::Snapshot;
+use Precache::Paths;
+use JSON::Fast;
+
+sub usage(--> Nil) {
+    say q:to/USAGE/;
+    precache-snapshot create  [dir]                          生成快照
+    precache-snapshot restore [dir]                          铺开快照（需匹配）
+    precache-snapshot list                                   列快照
+    precache-snapshot gc [--keep=N] [--max-mb=N]             清理旧快照
+    USAGE
+}
+
+my @args = @*ARGS;
+my $cmd = @args.elems ?? @args[0].Str !! 'help';
+my @rest = @args.elems > 1 ?? @args[1..*].List !! ().List;
+
+sub arg-named(Str $name, Int $default --> Int) {
+    for @rest -> $a {
+        if $a.starts-with("--$name=") {
+            return $a.substr($name.chars + 3).Int;
+        }
+    }
+    $default;
+}
+
+sub positional(--> IO::Path) {
+    for @rest -> $a {
+        next if $a.starts-with('--');
+        return $a.IO.absolute.IO;
+    }
+    '.'.IO.absolute.IO;
+}
+
+given $cmd {
+    when 'create' {
+        my %m = create-snapshot(positional(), :source<cli>);
+        my $mb = ((%m<size_bytes> // 0) / 1048576).round(0.1);
+        say "已生成快照 " ~ snapshot-id(positional())
+          ~ "  files={%m<file_count>}  size={$mb}MB";
+    }
+    when 'restore' {
+        my $p = positional();
+        if restore-snapshot($p) {
+            say "已铺开快照 " ~ snapshot-id($p);
+        }
+        else {
+            say "没有匹配的快照（内容 / 路径键 / 版本 不匹配）";
+            exit 1;
+        }
+    }
+    when 'list' {
+        my @all = list-snapshots();
+        if @all.elems == 0 { say "（无快照）"; }
+        for @all -> $s {
+            my $mb = (($s<size_bytes> // 0) / 1048576).round(0.1);
+            say "{$s<id>}  {$s<created_at> // '?'}  {$s<file_count> // 0} files  {$mb}MB  last_hit={$s<last_hit_at> // 'never'}";
+        }
+    }
+    when 'gc' {
+        my @removed = gc-snapshots(:keep(arg-named('keep', 3)), :max-mb(arg-named('max-mb', 100)));
+        say @removed.elems ?? "已删除 {@removed.elems} 个快照：{@removed.join(', ')}" !! '无需清理';
+    }
+    default { usage(); }
+}

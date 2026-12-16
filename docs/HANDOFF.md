@@ -1,6 +1,6 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.4.0** · 2026-12-16
+**当前版本：0.5.0** · 2026-12-16
 
 ## 范围（2026-12-16 用户澄清，重要）
 
@@ -59,6 +59,22 @@ Precache = Rakuish 的常驻加速层（把每次进程启动 1.4 s 固定成本
   Q-01 的代价，已记录）。
 - 验收：五套 88 断言全绿（t/05-m1 21：降级、live eval、多行、shared 状态、die→exit 1、
   warm 中位 < 1s、PRECACHE_DISABLE、daemon 死后降级）。
+
+## v0.5.0 / M4 已完成（2026-12-16）
+
+- `lib/Precache/Snapshot.rakumod`：content-digest（源文件排序 + sha1，nqp::sha1 需
+  `use nqp`）、path-key（$*VM.osname 归一 win/mac + 绝对路径 sha1 前 8）、
+  snapshot-id `v<ver>_<digest8>_<path-key>`、precomp-dirs（扫 ≤4 层找 .precomp）、
+  create-snapshot / restore-snapshot（三键匹配才铺）/ list-snapshots /
+  gc-snapshots(:keep,:max-mb) / rm-rf。
+- `bin/precache-snapshot`（无扩展名，zef bin 约定同 rakuish）：create / restore / list / gc。
+- META6：bin += precache-snapshot；provides += Precache::Snapshot。
+- 验收：t/08-snapshot 24 断言；八套 135 断言全绿；CLI 冒烟过（create→list→
+  restore after delete→gc）。
+- 未做：daemon 自动后台预热/自动快照（§7.5 的 T3/T4）、真实 152 s 重建 ≤5 s 实测、
+  "validated 后第一次成功运行才置真"（现在 create 即 validated=True）。
+- 实测小坑：`$*VM.osname` 在这里是 "mswin32" 不是 "win"——已归一；
+  `<[0-9a-f]>` 在 Raku 正则要写 `<[0..9 a..f]>`；IO::Path 无 rmtree 自写 rm-rf。
 
 ## v0.4.0 / M3 已完成（2026-12-16）
 

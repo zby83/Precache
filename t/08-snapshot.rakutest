@@ -1,0 +1,83 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Snapshot;
+use JSON::Fast;
+
+# M4：precomp 快照（create / restore / list / gc + 内容摘要 + 路径键）。
+
+my $tmp = $*TMPDIR.add("precache-m4-{$*PID}");
+my $home = $tmp.add('home');
+my $proj = $tmp.add('proj');
+$tmp.mkdir;
+$home.mkdir;
+$proj.mkdir;
+%*ENV<PRECACHE_HOME> = $home.Str;
+
+sub slurp-or(IO::Path $p, Str $d) { $p.e ?? ($p.slurp // $d) !! $d }
+
+END { try { Precache::Snapshot::rm-rf($tmp) } }
+
+# 造一个假项目：一个模块 + 两处 .precomp
+$proj.add('lib').mkdir;
+$proj.add('lib/Foo.rakumod').spurt("unit module Foo;\n");
+$proj.add('lib/.precomp/AAA').mkdir;
+$proj.add('lib/.precomp/AAA/gen.txt').spurt('compiled-1');
+$proj.add('.precomp').mkdir;
+$proj.add('.precomp/root.txt').spurt('root-cache');
+$proj.add('META6.json').spurt('{"name":"FakeProj","version":"0.0.1"}');
+
+my @dirs = precomp-dirs($proj);
+is-deeply @dirs.List, ('.precomp', 'lib/.precomp').List, 'precomp-dirs 找到两处 .precomp';
+
+my $id = snapshot-id($proj);
+like $id, /^ 'v' <[\d.]>+ '_' <[0..9 a..f]> ** 8 '_' /, "snapshot-id 形态对（$id）";
+is content-digest($proj).chars, 40, 'content-digest 是 sha1 hex（40 字符）';
+like path-key($proj), /^ ('win' | 'linux' | 'mac' | 'darwin') '-' <[0..9 a..f]> ** 8 /, 'path-key = os + 路径哈希';
+
+# ---- create ----------------------------------------------------------------
+my %m = create-snapshot($proj);
+is %m<schema>, 1, 'manifest schema=1';
+is %m<content_set_digest>, content-digest($proj), 'manifest 记录内容摘要';
+is %m<dirs>.elems, 2, 'manifest 记录两处 .precomp';
+ok (%m<file_count> // 0) >= 2, 'manifest file_count >= 2（两处镜像文件）';
+ok (%m<size_bytes> // 0) > 0, 'manifest size_bytes > 0';
+ok (%m<created_at> // '').chars > 0, 'manifest 有 created_at';
+my $snap = snapshots-dir.add($id);
+ok $snap.add('precomp/lib/.precomp/AAA/gen.txt').e, '快照里有 lib/.precomp 镜像';
+ok $snap.add('precomp/.precomp/root.txt').e, '快照里有根 .precomp 镜像';
+is $snap.add('precomp/lib/.precomp/AAA/gen.txt').slurp, 'compiled-1', '镜像内容一致';
+
+# ---- restore（铺开）：删掉原 .precomp 再恢复 ---------------------------------
+{
+    rm-rf($proj.add('lib/.precomp'));
+    rm-rf($proj.add('.precomp'));
+    nok $proj.add('lib/.precomp').e, '删干净了';
+    ok restore-snapshot($proj), 'restore 返回 True（匹配）';
+    is slurp-or($proj.add('lib/.precomp/AAA/gen.txt'), ''), 'compiled-1', 'lib/.precomp 恢复';
+    is slurp-or($proj.add('.precomp/root.txt'), ''), 'root-cache', '根 .precomp 恢复';
+}
+
+# ---- 源文件一变 → 摘要变 → 原快照不再匹配 ------------------------------------
+{
+    $proj.add('lib/Foo.rakumod').spurt("unit module Foo;\n# changed\n");
+    nok restore-snapshot($proj), '源变了：restore 返回 False（不铺错版本）';
+    isnt snapshot-id($proj), $id, 'snapshot-id 随内容变';
+}
+
+# ---- list / 再 create 两个快照 → gc ----------------------------------------
+{
+    my %m2 = create-snapshot($proj);
+    $proj.add('lib/Foo.rakumod').spurt("unit module Foo;\n# changed v3\n");
+    my %m3 = create-snapshot($proj);
+    my @all = list-snapshots();
+    is @all.elems, 3, 'list-snapshots 3 个';
+    my @removed = gc-snapshots(:keep(1));
+    is @removed.elems, 2, 'gc keep=1 → 删 2 个';
+    is list-snapshots().elems, 1, 'gc 后只剩 1 个';
+    my @left = list-snapshots();
+    ok (@left[0]<id> // '').chars > 0, '留下的记录有 id';
+    ok snapshots-dir.add(@left[0]<id>).d, '留下的目录在';
+}
+
+done-testing;
