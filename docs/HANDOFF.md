@@ -1,6 +1,16 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.10.0** · 2026-12-17
+**当前版本：0.10.1** · 2026-12-17
+
+## v0.10.1 / Linux 兼容修复（2026-12-17）
+
+- `Precache::Proc::rss-mb` 非 Windows 优先读 `/proc/<pid>/status` VmRSS（回退 `ps -o rss=`），
+  Windows 继续走 tasklist；修复 Linux 上 RSS 恒为 0（`t/07-m3`）。
+- shim autostart 在 POSIX 下把 daemon stdout/stderr 重定向到 `daemon.log`、stdin 接 `/dev/null`
+  再后台启动（避免常驻子进程占用调用方管道导致输出捕获永不 EOF；`t/10-cleanup`）。
+- `t/10-cleanup` POSIX 收尾用 `kill -TERM`；`t/12-manifest-run` 平台翻转夹具按当前运行时
+  os/os-tag 生成，Linux 下不再因 `win-` 替换为空而误判/覆盖 bundle 模块。
+- 验收：Linux Rakudo 2026.11 下 13 套 328 断言全绿；`raku-pm install .` 测试通过。
 
 ## v0.10.0 / 语义 profile 通用接入（2026-12-17）
 

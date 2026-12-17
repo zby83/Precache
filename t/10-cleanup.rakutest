@@ -159,16 +159,21 @@ EOF
     if $rt.e {
         my %i = try from-json($rt.slurp(:enc('utf8'))) // Nil;
         if %i.defined && (%i<pid> // Nil).defined {
-            my $tp = run('taskkill', '/PID', %i<pid>.Str, '/F');
-            my $killed = $tp.exitcode == 0;
-            unless $killed {
-                # pid 可能已变（test runner 的 pid 表），按命令行找 precache-daemon
-                my $ps = run('powershell', '-NoProfile', '-Command',
-                    "(Get-CimInstance Win32_Process -Filter \"Name='raku.exe'\" | Where-Object { \$_.CommandLine.contains('precache-daemon') }).ProcessId",
-                    :out).out.slurp;
-                for $ps.lines -> $pid {
-                    run('taskkill', '/PID', $pid.trim, '/F');
+            if $*DISTRO.is-win {
+                my $tp = run('taskkill', '/PID', %i<pid>.Str, '/F');
+                my $killed = $tp.exitcode == 0;
+                unless $killed {
+                    # pid 可能已变（test runner 的 pid 表），按命令行找 precache-daemon
+                    my $ps = run('powershell', '-NoProfile', '-Command',
+                        q{(Get-CimInstance Win32_Process -Filter "Name='raku.exe'" | Where-Object { $_.CommandLine.contains('precache-daemon') }).ProcessId},
+                        :out).out.slurp;
+                    for $ps.lines -> $pid {
+                        run('taskkill', '/PID', $pid.trim, '/F');
+                    }
                 }
+            }
+            else {
+                try { run('kill', '-TERM', %i<pid>.Str, :out, :err) };
             }
         }
     }

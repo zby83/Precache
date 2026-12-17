@@ -29,7 +29,18 @@ sub autostart-daemon(--> Bool:D) {
     my $root = $?FILE.IO.parent.parent.parent;   # lib/Precache → 仓库根
     my $daemon = $root.add('bin').add('precache-daemon.raku');
     return False unless $daemon.e;
-    # 脱手启动：Proc::Async 起完不 await（daemon 常驻不退出，await 会挂死）
+    # POSIX：daemon 的 stdout/stderr 重定向到 daemon.log（不能让常驻子进程
+    # 继承调用方的管道，否则父进程捕获输出时永远等不到 EOF）；stdin 接 /dev/null。
+    if !$*DISTRO.is-win {
+        try { precache-root.mkdir unless precache-root.e };
+        my $log = log-file.absolute.Str;
+        my $sh = try {
+            run('sh', '-c', 'exec "$0" "$1" >> "$2" 2>&1 < /dev/null &',
+                $*EXECUTABLE.Str, $daemon.absolute.Str, $log, :out, :err);
+        };
+        return ($sh.defined && $sh.exitcode == 0) ?? True !! False;
+    }
+    # Windows：脱手启动，Proc::Async 起完不 await（daemon 常驻不退出，await 会挂死）
     my $proc = Proc::Async.new($*EXECUTABLE.Str, $daemon.Str);
     try $proc.start;
     return $proc.started ?? True !! False;

@@ -1,5 +1,16 @@
 # Changes
 
+## 0.10.1 - 2026-12-17
+
+- **Linux 兼容修复（`raku-pm install .` 全绿，13 套 328 断言）**
+  - `Precache::Proc::rss-mb`：非 Windows 走 `/proc/<pid>/status` 的 VmRSS（失败回退 `ps -o rss=`），
+    修复 Linux 上始终返回 0 导致 `t/07-m3` RSS 观测失败；Windows 仍走 tasklist。
+  - shim `PRECACHE_AUTOSTART=1`：POSIX 下用 `sh` 把 daemon 的 stdout/stderr 重定向到 `daemon.log`、
+    stdin 接 `/dev/null` 后脱手启动，修复常驻 daemon 继承调用方输出管道导致调用方捕获输出时挂死；
+    Windows 行为不变。
+  - 测试跨平台：`t/10-cleanup` 在 POSIX 用 `kill -TERM` 收尾（Windows 仍 taskkill/PowerShell 兜底）；
+    `t/12-manifest-run` 的平台翻转夹具按当前运行时 os 反转，不再把 Linux 的 `linux`/`win-` 替换落空
+    （同时避免错误目录覆盖 bundle 模块导致预加载 marker 断言误报）。
 ## 0.10.0 - 2026-12-17
 
 - **语义 profile 通用接入：`precache exec` + manifest profiles + profile worker（Rakuish 首个用例）**

@@ -55,6 +55,14 @@ $bundle.add('precomp/lib').mkdir(:parents);
 my $mod-file = $bundle.add('precomp/lib/PcDemo.rakumod');
 $mod-file.spurt($src-text ~ "\nBEGIN \{ my \$fh = open('{$marker}', :w); \$fh.print('preloaded'); \$fh.close \}\n", :enc('utf8'));
 my $manifest-path = $bundle.add('manifest.json');
+sub flip-platform(Hash $p --> Hash) {
+    my %q = $p.clone;
+    my Str $old = (%q<os> // '').Str;
+    my Str $new = $old eq 'linux' ?? 'win' !! 'linux';
+    %q<os> = $new;
+    %q<tag> = %q<tag>.Str.subst("_{$old}-", "_{$new}-");
+    %q;
+}
 sub make-manifest(:$platform = $plat, :$bundle-id-override = '', :$precomp-ok = True, :$drop-provides = False) {
     my %m = %(
         schema => 1, package => 'PcDemo', version => '1.0.0', auth => 'demo:test',
@@ -93,7 +101,7 @@ $manifest-path.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
     is validate-manifest-file($tmp.add('no-such.json'))<code>, 'manifest_missing', '不存在 manifest → manifest_missing';
 
     my $p2 = $tmp.add('wrong-platform.json');
-    my %lin = %valid<platform>.clone; %lin<os> = 'linux'; %lin<tag> = %lin<tag>.subst('win-', 'linux-');
+    my %lin = flip-platform(%valid<platform>);
     my %wm = make-manifest(platform => %lin);
     $p2.spurt(to-json(%wm, :sorted-keys), :enc('utf8'));
     my %wv = validate-manifest-file($p2);
@@ -118,7 +126,8 @@ $manifest-path.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
     $p5.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
     is validate-manifest-file($p5)<code>, 'precomp_missing', 'precomp 文件缺失 → precomp_missing';
     # 错误平台目录里的 manifest
-    my $wrongdir = $prefix.add('precomp').add($plat<tag>.subst('win-', 'linux-')).add($bundle-name);
+    my %wrong-plat = flip-platform($plat);
+    my $wrongdir = $prefix.add('precomp').add(%wrong-plat<tag>).add($bundle-name);
     mkdir-tree($wrongdir);
     sub mkdir-tree(IO::Path $d) { $d.add('precomp/lib').mkdir(:parents); }
     $wrongdir.add('precomp/lib/PcDemo.rakumod').spurt($src-text, :enc('utf8'));
@@ -284,7 +293,7 @@ sub shim-run(:$cwd = $proj, :$stdin = '', :%env = %(), *@args) {
 # ---------- G5：错误平台 manifest → 回退直跑且只跑一次 ----------
 {
     my $badm = $tmp.add('run-wrong-platform.json');
-    my %lin = %valid<platform>.clone; %lin<os> = 'linux'; %lin<tag> = %lin<tag>.subst('win-', 'linux-');
+    my %lin = flip-platform(%valid<platform>);
     # 必须放在与 manifest tag 一致的目录校验才走到平台不匹配（这里直接放错目录也会被拒）
     $badm.spurt(to-json(make-manifest(platform => %lin), :sorted-keys), :enc('utf8'));
     my %r = shim-run('run', '--manifest', $badm.absolute.Str, '--', $count-script.absolute.Str, 'x y');
