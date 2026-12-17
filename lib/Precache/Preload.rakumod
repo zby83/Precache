@@ -28,6 +28,7 @@ unit module Precache::Preload;
 
 use JSON::Fast;
 use Precache::Paths;
+use Precache::Manifest;
 
 #| 读项目根 precache.json（无文件 → Nil；坏 JSON → die 带路径）。
 my sub load-config(IO::Path:D $cwd --> Hash) {
@@ -79,6 +80,72 @@ my sub run-capture(@argv, Int $timeout-s = 180 --> Hash) {
        out => @out.join, err => @err.join );
 }
 
+#| 解析 reku 命令：.raku → 当前解释器；裸命令在 PATH 上按平台后缀查找；
+#| raku-pm 的 .bat/.ps1 启动器尽量解析出它包装的 .raku 源脚本直接跑
+#| （Windows 下 Proc::Async 不能直接 spawn 无扩展名/仅 .ps1 的命令）。
+my sub reku-command(Str $raw --> List) {
+    my Str $name = $raw.trim;
+    my Str $found = '';
+    if $name.ends-with('.raku') {
+        return ($*EXECUTABLE.Str, $name).List;
+    }
+    my Bool $has-dir = $name.contains('/') || $name.contains('\\');
+    if !$has-dir {
+        my @exts = $*DISTRO.is-win
+            ?? < .exe .bat .cmd .ps1 '' >
+            !! < '' >;
+        my Str $sep = $*DISTRO.is-win ?? ';' !! ':';
+        my Str $path = (%*ENV<PATH> // %*ENV<Path> // %*ENV<path> // '').Str;
+        my @dirs = $path.split($sep).grep(*.chars);
+        my Bool $hit = False;
+        for @dirs -> $d {
+            last if $hit;
+            for @exts -> $ext {
+                my $p = $d.IO.add($name ~ $ext);
+                if $p.f { $found = $p.absolute.Str; $hit = True; last }
+            }
+        }
+        $found = $name unless $found.chars;
+    }
+    else {
+        $found = $name;
+    }
+    my $ext = ($found.IO.extension // '').lc;
+    if $ext eq 'bat' || $ext eq 'cmd' || $ext eq 'ps1' {
+        my $txt = '';
+        try { $txt = $found.IO.slurp(:enc('utf8')) } if $found.IO.f;
+        if $txt.chars {
+            for $txt.lines -> $line {
+                next unless $line.contains('raku ') || $line.contains('& raku');
+                if $line ~~ /(<-[ " ' \t ]>+) '.raku'/ {
+                    my $cand = ~$0;
+                    $cand ~= '.raku' unless $cand.ends-with('.raku');
+                    return ($*EXECUTABLE.Str, $cand).List if $cand.IO.f;
+                }
+            }
+        }
+        return $ext eq 'ps1'
+            ?? ('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $found).List
+            !! ('cmd.exe', '/d', '/c', $found).List;
+    }
+    if $ext eq 'exe' {
+        return ($found,).List;
+    }
+    # 无扩展名：shebang 指向 raku 时用当前解释器
+    my $first = '';
+    try {
+        my $fh = $found.IO.open(:bin);
+        my $head = $fh.read(128);
+        $fh.close;
+        my $t = try { $head.decode('utf-8') } // '';
+        $first = $t.lines[0] // '';
+    }
+    if $first.starts-with('#!') && ($first.contains('raku') || $first.contains('perl6')) {
+        return ($*EXECUTABLE.Str, $found).List;
+    }
+    ($found,).List;
+}
+
 #| 调 Reku 产出可达集清单并消费。失败/低置信度 → fallback（不 die）。
 my sub resolve-reach(IO::Path:D $cwd, %cfg, %env --> Hash) {
     my $spec = %cfg<reach> // %();
@@ -94,11 +161,9 @@ my sub resolve-reach(IO::Path:D $cwd, %cfg, %env --> Hash) {
     }
     my $mode = ($spec<mode> // 'eval').Str;
     my $reku = ($spec<reku> // %env<PRECACHE_REKU> // 'reku').Str;
-    my @argv = $reku.ends-with('.raku')
-        ?? ($*EXECUTABLE.Str, $reku, 'reach', $entry, $cwd.absolute.Str,
-            '--mode=' ~ $mode, '--json')
-        !! ($reku, 'reach', $entry, $cwd.absolute.Str,
-            '--mode=' ~ $mode, '--json');
+    my @reku-cmd = reku-command($reku);
+    my @argv = (|@reku-cmd, 'reach', $entry, $cwd.absolute.Str,
+                '--mode=' ~ $mode, '--json');
     my $timeout = (%env<PRECACHE_REACH_TIMEOUT_S> // '180').Int;
     $timeout = 180 if $timeout <= 0;
 
@@ -152,6 +217,45 @@ our sub resolve(IO::Path:D $cwd = $*CWD, :%env = %*ENV --> Hash) is export {
             return resolve-reach($cwd, $cfg, %env);
         }
     }
+
+    # 4) RakuPM 预编译包 manifest 来源（fallback/补充；环境或 precache.json 未显式给清单时）
+    my $mraw = '';
+    if %env<PRECACHE_MANIFEST>.defined && %env<PRECACHE_MANIFEST>.trim.chars {
+        $mraw = %env<PRECACHE_MANIFEST>.trim;
+    }
+    elsif $cfg.defined {
+        for ($cfg<manifest>, ($cfg<precache> ~~ Hash ?? $cfg<precache><manifest> !! Nil),
+             ($cfg<raku-pm> ~~ Hash ?? $cfg<raku-pm><manifest> !! Nil)) -> $cand {
+            if $cand.defined && $cand.Str.trim.chars {
+                $mraw = $cand.Str.trim;
+                last;
+            }
+        }
+    }
+    if $mraw.chars {
+        my IO::Path $mp = $mraw.IO;
+        $mp = $cwd.add($mraw).absolute.IO unless $mp.is-absolute;
+        my %v = validate-manifest-file($mp);
+        if %v<ok> {
+            my @mods = @(%v<preload> // ()).List;
+            if !@mods.elems {
+                @mods = %(%v<provides> // %()).keys.sort.List;
+            }
+            my @minc = @(%v<include> // ()).map(*.Str).List;
+            my @all-inc = (|@minc, |@inc).unique.List;
+            return %( modules => @mods.List, source => 'raku-pm-manifest',
+                      fallback => False, reason => '', reach => Nil, include => @all-inc,
+                      manifest => %v<summary>, manifest-code => 'ok',
+                      bundle_id => %v<bundle_id> );
+        }
+        return %( modules => (), source => 'raku-pm-manifest',
+                  fallback => True,
+                  reason => "RakuPM manifest 无效（{%v<code>}：{%v<reason>}）→ 退化为全量直跑",
+                  reach => Nil, include => @inc,
+                  manifest => Nil, manifest-code => (%v<code> // 'invalid'),
+                  bundle_id => (%v<bundle_id> // '') );
+    }
+
     %( modules => (), source => 'none', fallback => False, reason => '',
        reach => Nil, include => @inc );
 }

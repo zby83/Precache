@@ -88,6 +88,7 @@ our sub check(--> List) is export {
     }
 
     # --- 预加载（M6：消费 Reku 可达集清单，preload.json 由 daemon 启动时写）---
+    my $pm-manifest;
     my $pf = preload-file();
     if $pf.e {
         my $st = try from-json($pf.slurp(:enc('utf8')));
@@ -95,7 +96,13 @@ our sub check(--> List) is export {
             my $src = ($st<source> // 'none').Str;
             my $n = @($st<modules> // ()).elems;
             my $reach = $st<reach>;
+            $pm-manifest = $st<manifest> if $st<manifest> ~~ Hash;
             my $extra = '';
+            if $pm-manifest.defined && $pm-manifest ~~ Hash {
+                $extra ~= ", bundle={$pm-manifest<bundle_id> // '?'}"
+                        ~ " platform={$pm-manifest<platform> // '?'}"
+                        ~ " preload={$pm-manifest<preload> // 0}";
+            }
             if $reach.defined && $reach ~~ Hash {
                 # 0.8.1：reku-reach 的 reach.unresolved 是条数（数值），旧代码
                 # `@(0).elems` 会把标量 0 数成 1 → doctor 误报「未解析 1 条」。
@@ -121,6 +128,34 @@ our sub check(--> List) is export {
     }
     else {
         @out.push('preload: 无记录（daemon 未启动过）');
+    }
+
+    # --- bundle 摘要（RakuPM 预编译 manifest；daemon 实时统计优先，否则 preload 摘要）---
+    my @bundle-rows;
+    if $alive.defined {
+        my %bst = daemon-status();
+        if %bst.defined && %bst<bundles> ~~ Positional {
+            @bundle-rows = @(%bst<bundles>).grep(* ~~ Hash).List;
+        }
+    }
+    if @bundle-rows.elems {
+        @out.push("bundles: {+@bundle-rows} 个（daemon 统计）");
+        for @bundle-rows -> %b {
+            @out.push("  · {%b<package> // '?'}" ~ '@' ~ "{%b<version> // '?'} bundle_id={%b<bundle_id> // '?'}"
+                ~ " platform={%b<platform> // '?'} preload={%b<preload_count> // 0}"
+                ~ " hits={%b<hits> // 0} failures={%b<failures> // 0}"
+                ~ ((%b<last_reason> // '').chars ?? " last={%b<last_reason>}" !! ''));
+        }
+    }
+    elsif $pm-manifest.defined && $pm-manifest ~~ Hash {
+        @out.push("bundles: 1 个（来自 preload.json manifest）");
+        @out.push("  · {$pm-manifest<package> // '?'}" ~ '@' ~ "{$pm-manifest<version> // '?'}"
+            ~ " bundle_id={$pm-manifest<bundle_id> // '?'}"
+            ~ " platform={$pm-manifest<platform> // '?'}"
+            ~ " preload={$pm-manifest<preload> // 0} hits=0 failures=0");
+    }
+    else {
+        @out.push('bundles: 无');
     }
 
     # --- 命中情况（metrics.jsonl）---
@@ -192,9 +227,25 @@ our sub why(--> List) is export {
         no_runtime         => '无 runtime.json：daemon 没起 → L2 直跑（手动起：raku bin/precache-daemon.raku）',
         connect_failed     => '连不上 daemon（端口失效/daemon 崩了）→ L2 直跑',
         disabled_by_env    => 'PRECACHE_DISABLE=1 生效 → 强制直跑',
-        unsupported_form   => '命令形态不走加速（目前只接 -e，脚本/-I/-M 降级）',
+        unsupported_form   => '命令形态不走加速（支持 -e / 脚本 / run --manifest；-I/-M 等降级）',
         daemon_not_running => '无 runtime.json：daemon 没起 → L2 直跑',
         version_drift      => 'raku 版本变了，快照键不匹配 → 重建',
+        manifest_missing   => 'run --manifest 指定的 manifest 文件不存在 → 源码直跑',
+        manifest_corrupt   => 'manifest 损坏/不是合法 JSON → 拒绝复用，源码直跑',
+        manifest_schema    => 'manifest schema 不是 1（版本契约不兼容）→ 源码直跑',
+        manifest_fields    => 'manifest 缺少必须字段 → 源码直跑',
+        manifest_bundle_id => 'manifest bundle_id 复算不一致（被篡改/旧缓存）→ 源码直跑',
+        manifest_platform  => 'manifest 平台（raku/moar/backend/os/arch/tag）与当前运行时或目录 tag 不匹配 → 重编/直跑',
+        manifest_no_precomp => 'bundle 无预编译产物（precomp_ok=false / 编译失败）→ 源码直跑',
+        manifest_invalid   => 'manifest 无效 → 源码直跑',
+        precomp_missing    => 'manifest 的 provides.precomp 文件或 include 目录缺失 → 源码直跑',
+        script_missing     => '入口脚本不存在 → 直跑 raku 保留同样报错',
+        worker_spawn_failed => '预编译 worker 无法启动 → 校验阶段失败，安全回退直跑',
+        worker_died        => 'worker 执行中异常退出（脚本可能已产生副作用，不重复执行）',
+        timeout            => 'worker 执行超时被强杀（exit 124；不重复执行）',
+        busy               => 'daemon 反压拒绝（busy）→ 本次直跑',
+        protocol_error     => 'daemon 协议错误/提前断开 → 本次直跑',
+        daemon_fallback    => 'daemon 校验未通过并返回 fallback → 源码直跑',
     );
     for %by-reason.sort({ $^b.value <=> $^a.value }) -> $p {
         my $k = $p.key.Str;

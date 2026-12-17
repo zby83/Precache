@@ -59,9 +59,9 @@ sub try-serve(Str:D $op, Str:D $code, @script-args --> Int) {
     if $op eq 'eval' {
         %req<code> = $code;
     }
-    else {   # script
-        %req<script> = $code;                       # 绝对路径
-        %req<script_args> = [@script-args>>.Str];   # 传给脚本的 argv
+    else {                                         # script
+        %req<script> = $code;                      # 绝对路径
+        %req<script_args> = [@script-args>>.Str];  # 传给脚本的 argv
     }
     $sock.write(encode-frame(%req));
     my $code-out = -1;
@@ -92,8 +92,136 @@ sub try-serve(Str:D $op, Str:D $code, @script-args --> Int) {
     $code-out;
 }
 
+#| 按 RakuPM manifest 启动入口（§4.4）。返回 %(status, exit, reason, code)：
+#|   done        = daemon/worker 已执行，exit 即脚本退出码（含非零，不重跑）
+#|   fallback    = daemon 校验失败/无法安全执行（尚未运行脚本）→ 调用方直跑一次
+#|   unreachable = daemon 不在/连接失败/协议错/busy → 直跑一次
+sub run-direct-with-stdin(@direct, Str:D $stdin --> Nil) {
+    my @argv = ($*EXECUTABLE.Str, |@direct>>.Str.List);
+    my $p = Proc::Async.new(:w, |@argv);
+    my @o; my @e;
+    $p.stdout.tap(-> $c { @o.push($c) });
+    $p.stderr.tap(-> $c { @e.push($c) });
+    my $start = $p.start;
+    $p.print($stdin);
+    $p.close-stdin;
+    my $res = try { await $start };
+    print @o.join if @o;
+    $*ERR.print(@e.join) if @e;
+    $*ERR.flush;
+    exit (($res.defined && $res ~~ Proc) ?? $res.exitcode !! 1);
+}
+
+sub try-serve-manifest(Str:D $manifest, Str:D $script, @script-args, Str:D $cwd, Str :$stdin = '' --> Hash) {
+    my $rt = runtime-file;
+    return %( status => 'unreachable', reason => 'no_runtime' ) unless $rt.e;
+    my $info = try from-json($rt.slurp);
+    return %( status => 'unreachable', reason => 'no_runtime' )
+        unless $info.defined && $info ~~ Associative && ($info<port> // Nil).defined;
+    my $sock = try IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    return %( status => 'unreachable', reason => 'connect_failed' ) unless $sock.defined;
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%(
+        op => 'hello', token => ($info<token> // ''), proto => PROTO-VERSION,
+    )));
+    my $ack = $rd.next-frame;
+    return %( status => 'unreachable', reason => 'protocol_error' )
+        unless $ack.defined && ($ack<op> // '') eq 'ack';
+    my $timeout = (%*ENV<PRECACHE_TIMEOUT_MS> // '30000').Int;
+    $timeout = 30000 if $timeout <= 0;
+    $sock.write(encode-frame(%(
+        op => 'run-manifest', id => 1,
+        manifest => $manifest, script => $script,
+        script_args => [@script-args>>.Str], cwd => $cwd, stdin => $stdin,
+        isolation => 'auto', timeout_ms => $timeout,
+    )));
+    loop {
+        my $f = $rd.next-frame;
+        return %( status => 'unreachable', reason => 'protocol_error' ) unless $f.defined;
+        my $op-f = $f<op> // '';
+        if $op-f eq 'chunk' {
+            my $data = $f<data> // '';
+            if ($f<stream> // 'out') eq 'err' { $*ERR.print($data) }
+            else { $*OUT.print($data) }
+            next;
+        }
+        if $op-f eq 'busy' {
+            return %( status => 'unreachable', reason => 'busy' );
+        }
+        if $op-f eq 'fallback' {
+            return %( status => 'fallback', reason => ($f<reason> // 'daemon_fallback'),
+                      code => ($f<code> // '') );
+        }
+        if $op-f eq 'done' {
+            my $e = $f<err> // '';
+            if $e.chars {
+                $*ERR.print($e);
+                $*ERR.print("\n") unless $e.ends-with("\n");
+            }
+            return %( status => 'done', code => 'ok', reason => '',
+                      exit => ($f<exit_code> // 1).Int );
+        }
+    }
+}
+
 #| shim 主入口：返回进程退出码（或内部 degrade 直接 exit）。
 our sub shim-main(@args --> Int:D) is export {
+    # ---- run --manifest <path> -- <entry> [args...]（§4.4）----
+    if @args.elems >= 3 && @args[0] eq 'run' && @args[1] eq '--manifest' {
+        my $manifest = @args[2].Str;
+        my $sep = -1;
+        for ^@args.elems -> $i {
+            if @args[$i].Str eq '--' && $i >= 2 { $sep = $i; last }
+        }
+        if $sep < 0 || $sep + 1 >= @args.elems {
+            $*ERR.say('precache run 用法：precache run --manifest <path> -- <entry-script> [args...]');
+            return 2;
+        }
+        my $entry = @args[$sep + 1].Str;
+        my @eargs = $sep + 2 < @args.elems ?? @args[$sep + 2 .. *].List !! ();
+        my @direct = ($entry, |@eargs);
+        if (%*ENV<PRECACHE_DISABLE> // '') ne '' {
+            degrade(@direct, 'disabled_by_env');
+        }
+        my $mfile = $manifest.IO;
+        my $mabs = $mfile.is-absolute ?? $mfile.absolute !! $*CWD.add($manifest).absolute;
+        unless $mabs.IO.f {
+            Precache::Metrics::append(%( op => 'degrade', reason => 'manifest_missing', degraded => True ));
+            degrade(@direct, 'manifest_missing');
+        }
+        my $entry-abs = do {
+            my $e = $entry.IO;
+            $e.is-absolute ?? $e.absolute !! $*CWD.add($entry).absolute;
+        };
+        # stdin：管道输入由 shim 读入随请求发给 worker；TTY 不预读（留给子进程继承）。
+        # 若已预读而最终需要直跑，则用 run-direct-with-stdin 把同一份 stdin 喂给 child。
+        my Str $stdin = '';
+        my Bool $has-stdin = False;
+        try { if !$*IN.t { $stdin = $*IN.slurp; $has-stdin = True } };
+        my %res = %( status => 'unreachable', reason => 'connect_failed' );
+        try {
+            %res = try-serve-manifest($mabs, $entry-abs, @eargs, $*CWD.Str, :$stdin);
+            CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
+        }
+        if %res<status> eq 'unreachable' && autostart-daemon() {
+            sleep 2;
+            try {
+                %res = try-serve-manifest($mabs, $entry-abs, @eargs, $*CWD.Str, :$stdin);
+                CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
+            }
+        }
+        if %res<status> eq 'done' {
+            $*OUT.flush;
+            return (%res<exit> // 0).Int;
+        }
+        # fallback / unreachable：脚本尚未被执行 → 直跑一次（G5，不重复副作用）
+        my $reason = (%res<reason> // 'connect_failed').Str;
+        Precache::Metrics::append(%( op => 'degrade', reason => $reason, degraded => True ));
+        if $has-stdin { run-direct-with-stdin(@direct, $stdin) }
+        degrade(@direct, $reason);
+    }
+
     if (%*ENV<PRECACHE_DISABLE> // '') ne '' {
         degrade(@args, 'disabled_by_env');
     }

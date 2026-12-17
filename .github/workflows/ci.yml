@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        raku: [latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Raku
+        uses: Raku/setup-raku@v1
+        with:
+          raku-version: ${{ matrix.raku }}
+
+      - name: Install dependencies
+        run: zef install --deps-only --/test .
+
+      - name: Verify META6 provides
+        shell: bash
+        run: |
+          raku -Ilib -MJSON::Fast -e 'my $m = from-json(slurp "META6.json"); for $m<provides>.values -> $f { die "missing: $f\n" unless $f.IO.e }'
+
+      - name: Compile modules
+        shell: bash
+        run: |
+          set -e
+          for f in $(raku -Ilib -MJSON::Fast -e 'my $m = from-json(slurp "META6.json"); .say for $m<provides>.values'); do
+            echo "==> $f"
+            raku -c -Ilib "$f"
+          done
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -e
+          for f in t/[0-9]*.rakutest; do
+            echo "==> $f"
+            raku -Ilib "$f"
+          done
+
+  reku:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Raku
+        uses: Raku/setup-raku@v1
+        with:
+          raku-version: latest
+
+      - name: Install dependencies
+        run: zef install --deps-only --/test .
+
+      - name: Install Reku
+        shell: bash
+        run: git clone --depth 1 https://github.com/zby83/Reku.git .ci-reku
+
+      - name: Reku gate
+        shell: bash
+        run: raku -I.ci-reku/lib .ci-reku/bin/reku.raku check .

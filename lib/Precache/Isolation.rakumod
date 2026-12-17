@@ -14,20 +14,20 @@ unit module Precache::Isolation;
 
 # --- 强标记 → isolated -----------------------------------------------------
 my @ISOLATED = (
-    rx/ '%*ENV' /,                                       # 环境变量
+    rx/ '%*ENV' /,                                                      # 环境变量
     rx/ « ['spurt' | 'slurp' | 'shell' | 'run' | 'proc' | 'open'] » /,  # 文件 IO / 子进程
     rx/ '.^' ['add_method' | 'compose' | 'set_' | 'add_role'] /,        # MOP 修改
-    rx/ « ['does' | 'but'] » /,                          # 角色混入 / mixin
-    rx/ « ['BEGIN' | 'CHECK' | 'INIT'] » /,              # 编译期执行
-    rx/ « ['use' | 'require'] » /,                       # 显式加载（破坏 Tier 假设）
-    rx/ « 'sub' » \s+ « 'MAIN' » /,                      # sub MAIN
-    rx/ « ['exit' | 'quit'] » /,                         # 会直接杀 worker（§7.1 未列，保守补上）
+    rx/ « ['does' | 'but'] » /,                                         # 角色混入 / mixin
+    rx/ « ['BEGIN' | 'CHECK' | 'INIT'] » /,                             # 编译期执行
+    rx/ « ['use' | 'require'] » /,                                      # 显式加载（破坏 Tier 假设）
+    rx/ « 'sub' » \s+ « 'MAIN' » /,                                     # sub MAIN
+    rx/ « ['exit' | 'quit'] » /,                                        # 会直接杀 worker（§7.1 未列，保守补上）
 );
 
 # --- 弱标记 → recycled -----------------------------------------------------
 my @RECYCLED = (
-    rx/ « ['our' | 'class' | 'role' | 'multi'] » /,      # 可改全局状态的定义
-    rx/ « 'sub' » /,                                     # sub 定义（同上）
+    rx/ « ['our' | 'class' | 'role' | 'multi'] » /,  # 可改全局状态的定义
+    rx/ « 'sub' » /,                                 # sub 定义（同上）
 );
 
 # 已知纯函数白名单：出现在 `name(` 形态里也不算「未知函数」。
@@ -41,9 +41,9 @@ my %PURE-CALLS = <
 # 只做行级保守剥离，不做完整词法（够用即可）。
 my sub strip-noise(Str:D $s --> Str:D) {
     my $t = $s;
-    $t = $t.subst(rx/ '#' <-[\n]>* /, '', :g);        # 行注释
-    $t = $t.subst(rx/ '"' <-["]>* '"' /, '""', :g);   # 双引号字面量
-    $t = $t.subst(rx/ "'" <-[']>* "'" /, "''", :g);   # 单引号字面量
+    $t = $t.subst(rx/ '#' <-[\n]>* /, '', :g);       # 行注释
+    $t = $t.subst(rx/ '"' <-["]>* '"' /, '""', :g);  # 双引号字面量
+    $t = $t.subst(rx/ "'" <-[']>* "'" /, "''", :g);  # 单引号字面量
     $t
 }
 

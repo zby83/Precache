@@ -1,6 +1,22 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.8.1** · 2026-12-16
+**当前版本：0.9.0** · 2026-12-17
+
+## v0.9.0 / 工具链整合 Phase 3（2026-12-17）
+
+- `Precache::Manifest`：RakuPM `precomp-manifest.json` 独立校验器（schema/字段/平台五键
+  与 tag/目录 tag/bundle_id 复算/precomp_ok/provides.precomp 文件/include）；错误码
+  `manifest_missing` / `manifest_corrupt` / `manifest_platform` / `manifest_bundle_id` /
+  `manifest_no_precomp` / `precomp_missing` 等，全部不 die。
+- `Precache::Preload` 新增 `raku-pm-manifest` 来源（`PRECACHE_MANIFEST` 或 `precache.json`
+  的 `manifest` / `precache.manifest` / `raku-pm.manifest`），优先级在 env/config/reach 之后。
+- `precache run --manifest <path> -- <entry> [args...]`：shim → daemon `run-manifest`
+  op → 校验 manifest → 合并 preload → 按 isolation 复用/启动带 `-I<include>` + preload CSV
+  的 worker → worker 子进程带 cwd/stdin 执行脚本。校验失败/daemon 不在透明直跑一次；
+  执行中超时/异常退出返回 124/70 不重跑副作用。
+- status op 增加 `bundles`（bundle_id/package/version/platform/preload_count/hits/
+  failures/last_reason）与 `manifest_workers`；doctor/`--why` 展示与归因。
+- 新增 `t/12-manifest-run.rakutest`（64 断言）；t/01–t/11（226）回归全绿。
 
 ## 范围（2026-12-16 用户澄清，重要）
 

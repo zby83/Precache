@@ -1,0 +1,327 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Proto;
+use Precache::Manifest;
+use Precache::Preload;
+use Precache::Doctor;
+use JSON::Fast;
+
+# v0.9.0 — 工具链整合 Phase 3（T3.1–T3.4）：
+#   manifest reader/validator、Precache::Preload manifest 来源、
+#   `precache run --manifest <path> -- <entry> [args...]` e2e（daemon run-manifest op）、
+#   G5 回退只跑一次、status/doctor/--why 展示 bundle 摘要。
+
+my $tmp = $*TMPDIR.add("precache-manifest-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+my $shim = $root.add('bin').add('precache').absolute.Str;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+my $started-daemon;
+END {
+    try { $started-daemon.kill if $started-daemon.defined };
+    try { rm-tree($tmp) };
+    %*ENV<PRECACHE_HOME>:delete;
+    %*ENV<PRECACHE_MANIFEST>:delete;
+    %*ENV<PRECACHE_PRELOAD>:delete;
+    %*ENV<PRECACHE_DISABLE>:delete;
+    %*ENV<PRECACHE_TIMEOUT_MS>:delete;
+}
+
+# ---------- 夹具：临时 prefix + 合法 bundle/manifest ----------
+my $prefix = $tmp.add('prefix');
+my $target = $prefix.add('tgt');
+$target.add('site').mkdir(:parents);
+my $version = '1.0.0';
+my $src-text = q:to/SRC/;
+unit module PcDemo;
+our sub hi() is export { 'pc-demo-hi' }
+SRC
+my $marker = $tmp.add('preload-marker.txt').absolute.Str;
+my $plat = current-platform();
+my $src-digest = 'sha1:' ~ ('a' x 40);
+my $deps-digest = 'sha1:' ~ ('b' x 40);
+my $src8 = $src-digest.substr(5, 8);
+my $bundle-name = "PcDemo-{$version}-{$src8}";
+my $bundle = $prefix.add('precomp').add($plat<tag>).add($bundle-name);
+$bundle.add('precomp/lib').mkdir(:parents);
+my $mod-file = $bundle.add('precomp/lib/PcDemo.rakumod');
+$mod-file.spurt($src-text ~ "\nBEGIN \{ my \$fh = open('{$marker}', :w); \$fh.print('preloaded'); \$fh.close \}\n", :enc('utf8'));
+my $manifest-path = $bundle.add('manifest.json');
+sub make-manifest(:$platform = $plat, :$bundle-id-override = '', :$precomp-ok = True, :$drop-provides = False) {
+    my %m = %(
+        schema => 1, package => 'PcDemo', version => '1.0.0', auth => 'demo:test',
+        platform => $platform.clone,
+        install_root => $target.add('site').absolute.Str,
+        source_digest => $src-digest, deps_digest => $deps-digest,
+        entry => 'lib/PcDemo.rakumod', mode => 'eval',
+        preload => ['PcDemo'], isolation => 'shared',
+        provides => %( 'PcDemo' => %( source => 'lib/PcDemo.rakumod', precomp => 'precomp/lib/PcDemo.rakumod' ) ),
+        bins => [ %( name => 'pcdemo', source => 'bin/pcdemo' ) ],
+        precomp_include => 'precomp/lib',
+        precomp_ok => $precomp-ok, created_at => '2026-12-17T00:00:00Z',
+    );
+    %m<provides> = %() if $drop-provides;
+    %m<bundle_id> = $bundle-id-override.chars ?? $bundle-id-override !! bundle-id(%m);
+    %m;
+}
+my %valid = make-manifest();
+$manifest-path.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
+
+# ---------- T3.1 manifest validator ----------
+{
+    my %v = validate-manifest-file($manifest-path);
+    ok %v<ok>, '合法 manifest 校验通过';
+    is %v<code>, 'ok', 'code=ok';
+    is %v<bundle_id>, %valid<bundle_id>, 'bundle_id 返回';
+    is %v<include>.List.join('|'), $bundle.add('precomp/lib').absolute.Str, 'include 指向 bundle precomp/lib';
+    is %v<preload>.List.join(','), 'PcDemo', 'preload 列表来自 manifest';
+    is %v<package>, 'PcDemo', 'package 摘要';
+    is %v<platform>, $plat<tag>, 'platform 摘要';
+    is %v<summary><preload>, 1, 'bundle 摘要 preload 数';
+
+    my $bad = $tmp.add('bad.json');
+    $bad.spurt('{not json', :enc('utf8'));
+    is validate-manifest-file($bad)<code>, 'manifest_corrupt', '损坏 manifest → manifest_corrupt';
+    is validate-manifest-file($tmp.add('no-such.json'))<code>, 'manifest_missing', '不存在 manifest → manifest_missing';
+
+    my $p2 = $tmp.add('wrong-platform.json');
+    my %lin = %valid<platform>.clone; %lin<os> = 'linux'; %lin<tag> = %lin<tag>.subst('win-', 'linux-');
+    my %wm = make-manifest(platform => %lin);
+    $p2.spurt(to-json(%wm, :sorted-keys), :enc('utf8'));
+    my %wv = validate-manifest-file($p2);
+    nok %wv<ok>, '错误平台 manifest 被拒绝';
+    is %wv<code>, 'manifest_platform', 'code=manifest_platform';
+    like %wv<reason>, /'不匹配'/, '拒绝原因说明平台不匹配';
+
+    my $p3 = $tmp.add('tampered.json');
+    my %tm = make-manifest(bundle-id-override => ('sha1:' ~ ('0' x 40)));
+    $p3.spurt(to-json(%tm, :sorted-keys), :enc('utf8'));
+    is validate-manifest-file($p3)<code>, 'manifest_bundle_id', 'bundle_id 不符 → manifest_bundle_id';
+
+    my $p4 = $tmp.add('noprecomp.json');
+    my %nm = make-manifest(precomp-ok => False);
+    $p4.spurt(to-json(%nm, :sorted-keys), :enc('utf8'));
+    is validate-manifest-file($p4)<code>, 'manifest_no_precomp', 'precomp_ok=false → manifest_no_precomp';
+
+    # 缺 precomp 文件：在独立 bundle 目录里
+    my $badbundle = $prefix.add('precomp').add($plat<tag>).add('PcDemo-1.0.0-deadbeef');
+    $badbundle.mkdir(:parents);
+    my $p5 = $badbundle.add('manifest.json');
+    $p5.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
+    is validate-manifest-file($p5)<code>, 'precomp_missing', 'precomp 文件缺失 → precomp_missing';
+    # 错误平台目录里的 manifest
+    my $wrongdir = $prefix.add('precomp').add($plat<tag>.subst('win-', 'linux-')).add($bundle-name);
+    mkdir-tree($wrongdir);
+    sub mkdir-tree(IO::Path $d) { $d.add('precomp/lib').mkdir(:parents); }
+    $wrongdir.add('precomp/lib/PcDemo.rakumod').spurt($src-text, :enc('utf8'));
+    my $p6 = $wrongdir.add('manifest.json');
+    $p6.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
+    is validate-manifest-file($p6)<code>, 'manifest_platform', 'bundle 所在平台目录 tag 不一致 → manifest_platform';
+}
+
+# ---------- T3.2 Preload manifest 来源 ----------
+{
+    my $proj = $tmp.add('proj-preload');
+    $proj.mkdir;
+    $proj.add('precache.json').spurt(to-json(%( manifest => $manifest-path.absolute.Str )), :enc('utf8'));
+    my %r = Precache::Preload::resolve($proj, env => %());
+    is %r<source>, 'raku-pm-manifest', 'precache.json manifest → source=raku-pm-manifest';
+    ok !%r<fallback>, '合法 manifest 不退化';
+    is @(%r<modules>).List.join(','), 'PcDemo', 'modules 来自 manifest preload';
+    my @inc-list = %r<include>.List;
+    ok @inc-list.grep({ .contains('precomp') && .contains('lib') }).elems > 0,
+       'include 含 manifest precomp/lib';
+    ok %r<manifest><bundle_id>.contains('sha1:'), '返回 manifest 摘要';
+
+    my %env = Precache::Preload::resolve($proj, env => %( PRECACHE_PRELOAD => 'E::N' ));
+    is %env<source>, 'env', 'env 优先级仍高于 manifest';
+    $proj.add('precache.json').spurt(to-json(%( preload => ['Cfg::A'], manifest => $manifest-path.absolute.Str )), :enc('utf8'));
+    my %cfg = Precache::Preload::resolve($proj, env => %());
+    is %cfg<source>, 'config', 'config preload 优先级仍高于 manifest';
+
+    $proj.add('precache.json').spurt(to-json(%( manifest => $tmp.add('nope.json').absolute.Str )), :enc('utf8'));
+    my %bad = Precache::Preload::resolve($proj, env => %());
+    ok %bad<fallback>, '无效 manifest → fallback';
+    like %bad<reason>, /'manifest'/, 'fallback 原因提到 manifest';
+    is %bad<manifest-code>, 'manifest_missing', '保留 manifest 错误码';
+}
+
+# ---------- T3.3/T3.4 e2e：daemon + run --manifest ----------
+my $home = $tmp.add('home');
+$home.mkdir;
+%*ENV<PRECACHE_HOME> = $home.Str;
+%*ENV<PRECACHE_MANIFEST> = $manifest-path.absolute.Str;
+runtime-file.unlink if runtime-file.e;
+preload-file.unlink if preload-file.e;
+metrics-file.unlink if metrics-file.e;
+
+my $daemon = Proc::Async.new($exe, $daemon-script);
+$started-daemon = $daemon;
+my $done = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 25 { sleep 0.2 }
+ok runtime-file.e, 'daemon 写出 runtime.json';
+
+my $proj = $tmp.add('run-proj');
+$proj.mkdir;
+my $counter = $proj.add('counter.txt');
+my $script = $proj.add('tool.raku');
+$script.spurt(q:to/RAKU/, :enc('utf8'));
+use PcDemo;
+say "OUT:" ~ PcDemo::hi() ~ ":" ~ @*ARGS.join('|');
+say "CWD:" ~ $*CWD.Str;
+if (@*ARGS[0] // '') eq '--exit' { exit @*ARGS[1].Int; }
+if (@*ARGS[0] // '') eq '--die' { note "boom-err"; exit 3; }
+if (@*ARGS[0] // '') eq '--stdin' { my $x = $*IN.slurp; say "IN:" ~ $x.trim; exit 7; }
+RAKU
+my $count-script = $proj.add('count.raku');
+$count-script.spurt(q:to/RAKU/.subst('__COUNTER__', $counter.absolute.Str), :enc('utf8'));
+my $f = '__COUNTER__';
+my $n = $f.IO.e ?? $f.IO.slurp.trim.Int !! 0;
+$f.IO.spurt(($n + 1).Str);
+say "COUNT:" ~ ($n + 1) ~ ":" ~ @*ARGS.join('|');
+exit 0;
+RAKU
+
+sub shim-run(:$cwd = $proj, :$stdin = '', :%env = %(), *@args) {
+    # 用 Proc::Async 统一支持 stdin 管道 + 捕获 stdout/stderr
+    my %old;
+    for %env.kv -> $k, $v { %old{$k} = %*ENV{$k}; %*ENV{$k} = $v }
+    LEAVE {
+        for %old.kv -> $k, $v {
+            if $v.defined { %*ENV{$k} = $v } else { %*ENV{$k}:delete }
+        }
+    }
+    my $p = $stdin.chars ?? Proc::Async.new(:w, $exe, $shim, |@args)
+                         !! Proc::Async.new($exe, $shim, |@args);
+    my @o; my @e;
+    $p.stdout.tap(-> $c { @o.push($c) });
+    $p.stderr.tap(-> $c { @e.push($c) });
+    my $old-cwd = $*CWD;
+    chdir($cwd.Str);
+    my $start = $p.start;
+    if $stdin.chars { $p.print($stdin); $p.close-stdin; }
+    my $res = try { await $start };
+    chdir($old-cwd.Str);
+    my $code = ($res.defined && $res ~~ Proc) ?? $res.exitcode !! -1;
+    (code => $code, out => @o.join, err => @e.join);
+}
+
+{
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--', $script.absolute.Str,
+                     'arg one', '中文参数');
+    is %r<code>, 0, 'run --manifest 成功 exit 0';
+    like %r<out>, /'OUT:pc-demo-hi:arg one|中文参数'/, '预载模块可用 + 参数（含空格/中文）原样透传';
+    like %r<out>, /'CWD:'/, '输出含 cwd';
+    ok %r<out>.contains($proj.absolute.Str), 'worker 子进程 cwd 与客户端一致';
+    ok $marker.IO.e, 'worker 启动时预加载了 manifest preload 模块（marker 存在）';
+}
+
+{
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--', $script.absolute.Str,
+                     '--exit', '42');
+    is %r<code>, 42, 'run --manifest 保留脚本 exit 42';
+    like %r<out>, /'OUT:pc-demo-hi:--exit|42'/, 'exit 42 前 stdout 正常';
+}
+
+{
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--', $script.absolute.Str,
+                     '--die');
+    is %r<code>, 3, 'run --manifest 保留脚本 exit 3';
+    like %r<err>, /'boom-err'/, 'stderr 原样回传';
+}
+
+{
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--', $script.absolute.Str,
+                     '--stdin', stdin => "hello-stdin\n");
+    is %r<code>, 7, 'run --manifest stdin 管道输入 + exit 7';
+    like %r<out>, /'IN:hello-stdin'/, 'stdin 内容透传且只消费一次';
+}
+
+# 连续第二次请求：复用 manifest worker，不重复启动进程；preload marker 仍在
+{
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--', $script.absolute.Str, 'second');
+    is %r<code>, 0, '第二次 run --manifest 成功';
+    like %r<out>, /'OUT:pc-demo-hi:second'/, '第二次输出正确';
+}
+
+# ---------- status/doctor 展示 bundle 摘要 ----------
+{
+    my $info = from-json(runtime-file.slurp);
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $f = $rd.next-frame;
+    ok $f.defined && $f<op> eq 'status', 'status op 返回';
+    ok $f<bundles> ~~ Positional && @($f<bundles>).elems >= 1, 'status 含 bundles 摘要';
+    my %b = @($f<bundles>).first({ ($_<bundle_id> // '') eq %valid<bundle_id> });
+    ok %b.elems > 0, 'status bundles 含本次 bundle_id';
+    is %b<package>, 'PcDemo', 'status bundle package';
+    is %b<platform>, $plat<tag>, 'status bundle platform';
+    ok %b<preload_count> == 1, 'status bundle preload_count=1';
+    ok %b<hits> >= 5, "status bundle hits 累计（实测 {%b<hits>}）";
+    is %b<failures>, 0, 'status bundle failures=0';
+}
+
+{
+    my @lines = Precache::Doctor::check();
+    ok @lines.first({ .contains('source=raku-pm-manifest') && .contains('bundle=sha1:') }).defined,
+       'doctor preload 行展示 manifest bundle 摘要';
+    ok @lines.first({ .contains('bundles: 1') }).defined, 'doctor 展示 bundles 数量';
+    ok @lines.first({ .contains($plat<tag>) && .contains('hits=') }).defined,
+       'doctor bundle 行展示平台/命中';
+}
+
+# ---------- G5：错误平台 manifest → 回退直跑且只跑一次 ----------
+{
+    my $badm = $tmp.add('run-wrong-platform.json');
+    my %lin = %valid<platform>.clone; %lin<os> = 'linux'; %lin<tag> = %lin<tag>.subst('win-', 'linux-');
+    # 必须放在与 manifest tag 一致的目录校验才走到平台不匹配（这里直接放错目录也会被拒）
+    $badm.spurt(to-json(make-manifest(platform => %lin), :sorted-keys), :enc('utf8'));
+    my %r = shim-run('run', '--manifest', $badm.absolute.Str, '--', $count-script.absolute.Str, 'x y');
+    is %r<code>, 0, '错误平台 manifest → 回退直跑 exit 0';
+    like %r<out>, /'COUNT:1:x y'/, '回退直跑输出/参数正确';
+    is $counter.IO.slurp.trim, '1', '回退直跑只执行一次（无重复副作用）';
+    my @m = Precache::Metrics::read();
+    ok @m.first({ ($_<reason> // '') eq 'manifest_platform' }).defined,
+       '错误平台回退记 metrics（reason=manifest_platform）';
+    my @why = Precache::Doctor::why();
+    ok @why.first({ .contains('manifest_platform') }).defined, 'doctor --why 归因 manifest_platform';
+}
+
+{
+    my %r = shim-run('run', '--manifest', $tmp.add('missing.json').absolute.Str, '--',
+                     $count-script.absolute.Str, 'z');
+    is %r<code>, 0, 'manifest 不存在 → 回退直跑 exit 0';
+    like %r<out>, /'COUNT:2:z'/, 'manifest 缺失直跑输出正确（只一次）';
+    is $counter.IO.slurp.trim, '2', 'manifest 缺失只执行一次';
+}
+
+# ---------- 开关 PRECACHE_DISABLE=1、无 daemon → 直跑 ----------
+{
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--',
+                     $count-script.absolute.Str, 'dis', :env(%( PRECACHE_DISABLE => '1' )));
+    is %r<code>, 0, 'PRECACHE_DISABLE=1 → 直跑 exit 0';
+    like %r<out>, /'COUNT:3:dis'/, 'PRECACHE_DISABLE=1 直跑输出正确';
+}
+
+# ---------- 杀 daemon → 后续 run --manifest 直接降级 ----------
+{
+    $daemon.kill;
+    sleep 0.6;
+    my %r = shim-run('run', '--manifest', $manifest-path.absolute.Str, '--',
+                     $count-script.absolute.Str, 'nod');
+    is %r<code>, 0, 'daemon 不在 → run --manifest 直跑 exit 0';
+    like %r<out>, /'COUNT:4:nod'/, 'daemon 不在直跑输出正确';
+}
+
+done-testing;

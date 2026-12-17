@@ -125,7 +125,11 @@ my sub tree-stats(IO::Path $p, @acc) {   # [files, bytes]
 }
 
 #| 生成快照：把项目里所有 .precomp 目录镜像进 snapshots/<id>/precomp/。
-our sub create-snapshot(IO::Path $project, Str :$source = 'manual' --> Hash) is export {
+our sub create-snapshot(
+    IO::Path $project,
+    Str :$source = 'manual',
+    --> Hash
+) is export {
     my @dirs = precomp-dirs($project);
     die "Precache::Snapshot: 项目下没找到 .precomp 目录（{$project}）" unless @dirs;
     my $id = snapshot-id($project);
@@ -152,7 +156,7 @@ our sub create-snapshot(IO::Path $project, Str :$source = 'manual' --> Hash) is 
         source             => $source,
         validated          => True,
         last_hit_at        => Nil,
-        ;
+    ;
     $dest.add('manifest.json').spurt(to-json(%manifest, :sorted-keys), :enc('utf8'));
     %manifest;
 }
@@ -198,7 +202,11 @@ our sub list-snapshots(--> List) is export {
 
 #| GC：留最近 $keep 个 + 每 raku 版本至少 1 个；总量超 $max-mb 再按旧删。
 #| 返回被删的快照 id 列表。
-our sub gc-snapshots(Int:D :$keep = 3, Int:D :$max-mb = 100 --> List) is export {
+our sub gc-snapshots(
+    Int:D :$keep = 3,
+    Int:D :$max-mb = 100,
+    --> List
+) is export {
     my @all = list-snapshots().reverse.List;   # 新 → 旧
     my @removed;
     my %kept-ver;

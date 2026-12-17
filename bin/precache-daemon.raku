@@ -17,6 +17,7 @@ use Precache::Isolation;
 use Precache::Proc;
 use Precache::Metrics;
 use Precache::Preload;
+use Precache::Manifest;
 use JSON::Fast;
 
 my $worker-file = $?FILE.IO.parent.add('precache-worker.raku').absolute;
@@ -71,7 +72,7 @@ try {
         }
     }
 }
-my @preload-inc = @(%preload<include> // ()).map({ '-I' ~ $_ });
+my @preload-inc = @(%preload<include> // ()).map(*.Str).List;
 my $preload-csv = @(%preload<modules> // ()).join(',');
 try { preload-file.spurt(to-json(%preload, :sorted-keys), :enc('utf8')) };
 say "precache-daemon: preload " ~ (@(%preload<modules> // ()).elems)
@@ -96,17 +97,27 @@ my Int $auto-snapshot = (%*ENV<PRECACHE_AUTO_SNAPSHOT> // '0').Int;
 my Lock $spawn-lock .= new;
 my Lock $state-lock .= new;
 
-my $shared;          # 长期 worker：%( sock, rd, proc, pid )
-my $pending;         # 蓝绿：已就绪待接管的新 worker
+my $shared;   # 长期 worker：%( sock, rd, proc, pid )
+my $pending;  # 蓝绿：已就绪待接管的新 worker
 my Bool $rotating = False;
 my Int $served = 0;
-my Int $degraded-count = 0;   # daemon 侧降级/异常请求数（status op 报告用）
-my Int $started-at = time;    # uptime 计算
-my Int $last-request-at = time;   # 空闲自杀计时基准（任何连接都算活动）
+my Int $degraded-count = 0;      # daemon 侧降级/异常请求数（status op 报告用）
+my Int $started-at = time;       # uptime 计算
+my Int $last-request-at = time;  # 空闲自杀计时基准（任何连接都算活动）
+my %bundles;            # bundle_id => summary（给 status/doctor 展示）
+my %manifest-workers;   # key => worker（按 manifest + preload + mode 复用）
 
-sub spawn-worker(--> Hash) {
-    # argv：raku [-I<include>...] worker.raku <wport> <token> <preload-csv>
-    my @argv = ($raku, |@preload-inc, $worker-file, $wport.Str, $token, $preload-csv);
+sub spawn-worker(:@inc-dirs = @preload-inc, Str :$preloads = $preload-csv,
+                 Str :$install-root = '', :@child-inc = () --> Hash) {
+    # argv：raku [-I<include>...] worker.raku <wport> <token> <preload-csv> [child-include...]
+    my @argv = ($raku, |@inc-dirs.map({ '-I' ~ $_ }), $worker-file,
+                $wport.Str, $token, $preloads, |@child-inc);
+    # 预编译包依赖装在 manifest.install_root（inst# 仓库）；worker 与脚本子进程都要继承。
+    my $old-lib = %*ENV<RAKULIB>;
+    if $install-root.chars {
+        %*ENV<RAKULIB> = 'inst#' ~ $install-root
+            ~ (($old-lib // '').chars ?? ',' ~ $old-lib !! '');
+    }
     my $proc = Proc::Async.new(|@argv);
     try $proc.start;
     loop {
@@ -115,14 +126,20 @@ sub spawn-worker(--> Hash) {
         my $f = $rd.next-frame;
         if $f.defined && ($f<op> // '') eq 'worker-hello'
            && ($f<token> // '') eq $token {
-            return %( sock => $conn, rd => $rd, proc => $proc,
-                     pid => ($f<pid> // 0).Int );
+            my %w = %( sock => $conn, rd => $rd, proc => $proc,
+                       pid => ($f<pid> // 0).Int,
+                       preloaded => @($f<preloaded> // ()).map(*.Str).List,
+                       preload_failed => @($f<preload_failed> // ()).map(*.Str).List );
+            if $install-root.chars {
+                if $old-lib.defined { %*ENV<RAKULIB> = $old-lib } else { %*ENV<RAKULIB>:delete }
+            }
+            return %w;
         }
         try $conn.close;
     }
 }
 
-sub safe-spawn(--> Hash) { $spawn-lock.protect({ spawn-worker() }) }
+sub safe-spawn(*%args --> Hash) { $spawn-lock.protect({ spawn-worker(|%args) }) }
 
 sub kill-worker(%w --> Nil) {
     try { %w<proc>.kill if (%w<proc> // Nil).defined }
@@ -175,6 +192,143 @@ sub start-rotation(--> Nil) {
 
 my Int $in-flight = 0;    # 正在服务的连接数（串行模型 ≈ 队列长度）
 
+sub send-fallback($conn, Int $id, Str $code, Str $reason --> Nil) {
+    try $conn.write(encode-frame(%( op => 'fallback', id => $id, code => $code, reason => $reason )));
+}
+
+sub bundle-stat-for(%v, Str $fallback-key --> Hash) {
+    my Str $bid = (%v<bundle_id> // '').Str;
+    my $key = $bid.chars ?? $bid !! $fallback-key;
+    %bundles{$key} //= %(
+        bundle_id => $bid, package => (%v<package> // '').Str,
+        version => (%v<version> // '').Str, platform => (%v<platform> // '').Str,
+        preload_count => @(%v<preload> // ()).elems,
+        hits => 0, failures => 0, last_reason => '',
+        last_manifest => (%v<summary><manifest> // '').Str,
+    );
+    %bundles{$key};
+}
+
+sub handle-run-manifest($conn, %req --> Nil) {
+    my $id = (%req<id> // 0).Int;
+    my Str $mpath = (%req<manifest> // '').Str;
+    my Str $script = (%req<script> // '').Str;
+    my @sargs = @(%req<script_args> // ()).list;
+    my Str $cwd = (%req<cwd> // '').Str;
+    my Str $stdin = (%req<stdin> // '').Str;
+    my Int $timeout = (%req<timeout_ms> // 30000).Int;
+    $timeout = 30000 if $timeout <= 0;
+    my $t0 = now;
+
+    my %v = validate-manifest-file($mpath.IO);
+    my $stat := bundle-stat-for(%v, $mpath);
+    unless %v<ok> {
+        my Str $code = (%v<code> // 'manifest_invalid').Str;
+        my Str $reason = (%v<reason> // $code).Str;
+        $stat<failures>++;
+        $stat<last_reason> = $code;
+        $degraded-count++;
+        Precache::Metrics::append(%( op => 'run-manifest', bundle_id => (%v<bundle_id> // ''),
+            package => (%v<package> // ''), platform => (%v<platform> // ''),
+            exit_code => 0, total_ms => ((now - $t0) * 1000).Int,
+            degraded => True, reason => $code ));
+        send-fallback($conn, $id, $code, $reason);
+        return;
+    }
+
+    unless $script.chars && $script.IO.f {
+        $stat<failures>++;
+        $stat<last_reason> = 'script_missing';
+        $degraded-count++;
+        Precache::Metrics::append(%( op => 'run-manifest', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, exit_code => 0,
+            total_ms => ((now - $t0) * 1000).Int, degraded => True, reason => 'script_missing' ));
+        send-fallback($conn, $id, 'script_missing', "入口脚本不存在：{$script}");
+        return;
+    }
+
+    $stat<hits>++;
+    my @pre-mod = (@(%preload<modules> // ()), |@(%v<preload> // ())).unique.List;
+    my Str $pcsv = @pre-mod.join(',');
+    my @inc-dirs = (@(%v<include> // ()), |@(%preload<include> // ())).unique.List;
+    my Str $req-mode = (%req<isolation> // 'auto').Str;
+    my Str $hint = (%v<isolation> // 'auto').Str;
+    my Str $mode = 'shared';
+    if $req-mode (elem) <shared recycled isolated> { $mode = $req-mode }
+    elsif $req-mode ne 'auto' { $mode = $hint (elem) <shared recycled isolated> ?? $hint !! 'isolated' }
+    else { $mode = $hint (elem) <shared recycled isolated> ?? $hint !! 'shared' }
+
+    my Str $key = $mpath ~ "\0" ~ $pcsv ~ "\0" ~ @inc-dirs.join("\x1f") ~ "\0" ~ $mode;
+    my %spawn-args = (
+        inc-dirs => @inc-dirs, preloads => $pcsv,
+        install-root => (%v<install-root> // '').Str, child-inc => @inc-dirs,
+    );
+    my %w;
+    if $mode eq 'isolated' || !(%manifest-workers{$key}:exists) {
+        %w = safe-spawn(|%spawn-args);
+        %manifest-workers{$key} = %w unless $mode eq 'isolated';
+    }
+    else {
+        %w = %manifest-workers{$key};
+    }
+
+    my $payload = encode-frame(%(
+        op => 'script', id => $id, script => $script,
+        script_args => [@sargs>>.Str], cwd => $cwd, stdin => $stdin,
+        timeout_ms => $timeout,
+    ));
+    my Bool $sent = False;
+    for 1..2 -> $attempt {
+        my $okw = try { %w<sock>.write($payload); True } // False;
+        if $okw { $sent = True; last }
+        kill-worker(%w);
+        %manifest-workers{$key}:delete unless $mode eq 'isolated';
+        %w = safe-spawn(|%spawn-args);
+        %manifest-workers{$key} = %w unless $mode eq 'isolated';
+    }
+    unless $sent {
+        $stat<failures>++;
+        $stat<last_reason> = 'worker_spawn_failed';
+        $degraded-count++;
+        Precache::Metrics::append(%( op => 'run-manifest', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, exit_code => 70,
+            total_ms => ((now - $t0) * 1000).Int, degraded => True, reason => 'worker_spawn_failed' ));
+        send-fallback($conn, $id, 'worker_spawn_failed', 'worker 无法启动');
+        return;
+    }
+
+    my $res = relay-to-client($conn, %w, $timeout);
+    my Int $total-ms = ((now - $t0) * 1000).Int;
+    if $res eq 'timeout' {
+        send-done($conn, $id, 124, "超时（>{$timeout} ms），已强杀 worker");
+        $stat<failures>++; $stat<last_reason> = 'timeout'; $degraded-count++;
+        Precache::Metrics::append(%( op => 'run-manifest', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, exit_code => 124,
+            total_ms => $total-ms, degraded => True, reason => 'timeout' ));
+        kill-worker(%w);
+        %manifest-workers{$key}:delete unless $mode eq 'isolated';
+    }
+    elsif $res eq 'died' {
+        send-done($conn, $id, 70, 'worker 异常退出');
+        $stat<failures>++; $stat<last_reason> = 'worker_died'; $degraded-count++;
+        Precache::Metrics::append(%( op => 'run-manifest', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, exit_code => 70,
+            total_ms => $total-ms, degraded => True, reason => 'worker_died' ));
+        kill-worker(%w);
+        %manifest-workers{$key}:delete unless $mode eq 'isolated';
+    }
+    else {
+        $stat<last_reason> = '';
+        Precache::Metrics::append(%( op => 'run-manifest', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, exit_code => 0,
+            total_ms => $total-ms, degraded => False ));
+        if $mode (elem) <isolated recycled> {
+            kill-worker(%w);
+            %manifest-workers{$key}:delete;
+        }
+    }
+}
+
 sub serve-client($conn, FrameReader $rd --> Nil) {
     $conn.write(encode-frame(%( op => 'ack', proto => PROTO-VERSION )));
     loop {
@@ -183,6 +337,10 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
         my $op = $req<op> // '';
         if $op eq 'ping' {
             $conn.write(encode-frame(%( op => 'pong', id => ($req<id> // 0) )));
+            next;
+        }
+        if $op eq 'run-manifest' {
+            handle-run-manifest($conn, $req);
             next;
         }
         unless $op eq 'eval' | 'script' {
@@ -307,6 +465,8 @@ sub handle-status($conn, FrameReader $rd --> Nil) {
                             source   => (%preload<source> // 'none'),
                             fallback => (%preload<fallback> // False) ?? True !! False,
                             reason   => (%preload<reason> // '').Str ),
+        bundles       => [%bundles.values],
+        manifest_workers => %manifest-workers.elems,
     );
     try $conn.write(encode-frame(%info));
     try $conn.close;
@@ -408,7 +568,8 @@ loop {
         $state-lock.protect: {
             kill-worker($shared) if $shared.defined;
             kill-worker($pending) if $pending.defined;
-            $shared = Nil; $pending = Nil;
+            kill-worker($_) for %manifest-workers.values;
+            $shared = Nil; $pending = Nil; %manifest-workers = ();
         };
         try runtime-file.unlink if runtime-file.e;
         # 直接 exit：阻塞在 accept 上的 supervisor 线程不挡进程退出（exit 是硬退出）
@@ -430,7 +591,8 @@ loop {
 $state-lock.protect: {
     kill-worker($shared) if $shared.defined;
     kill-worker($pending) if $pending.defined;
-    $shared = Nil; $pending = Nil;
+    kill-worker($_) for %manifest-workers.values;
+    $shared = Nil; $pending = Nil; %manifest-workers = ();
 };
 try runtime-file.unlink if runtime-file.e;
 say "precache-daemon exited pid=$*PID";

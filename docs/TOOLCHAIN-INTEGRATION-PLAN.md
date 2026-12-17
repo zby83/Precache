@@ -1,6 +1,8 @@
 # RakuPM × Reku × Precache 工具链整合与预编译加载实施路线图
 
-> 状态：待实施（2026-12-17）
+> 状态：已实施（2026-12-17）—— Reku 1.6.0 / RakuPM 1.14.0 / Precache 0.9.0 / Rakuish 1.35.2
+> 验收：Windows 全套回归 + 真实 Rakuish 安装链路 + WSL 第二平台端到端均通过；
+> 实施偏差备忘见文末“实施记录（2026-12-17）”。
 > 适用对象：接手实施的 AI / 开发者
 > 仓库：
 > - RakuPM（包管理器 / 编排入口）：`C:\Users\Administrator\raku-pm`（基线 v1.12.2，commit `64e8e88`）
@@ -390,3 +392,27 @@ Phase 3 与 Phase 4 在 Phase 2 manifest 稳定后并行推进：Precache 独立
 ---
 
 *本文档为跨仓库实施契约与路线图；若实施中调整字段/命令名，先同步更新本文档与各仓库测试/文档，再继续编码。*
+
+---
+
+## 实施记录（2026-12-17）
+
+- **版本**：Reku `1.6.0`、RakuPM `1.14.0`、Precache `0.9.0`、Rakuish `1.35.2`。
+- **验证**：
+  - Reku 13 套（279 断言）全过；RakuPM `t/` 108 + `xt/` 41 全过 + 具名实参/文档/个人痕迹检查全过；
+    Precache 12 套（新 `t/12-manifest-run` 64 断言）通过；Rakuish `t/51/t/53/t/37/t/125` 通过。
+  - Windows 真实闭环：RakuPM 安装 Rakuish `1.35.2` → manifest preload 3 模块 → launcher 直跑/opt-in Precache；
+    Precache daemon `run-manifest` 输出/exit/stdin/cwd 正确，status `preload=3 / failures=0`。
+  - WSL2（Linux x64，Rakudo 2026.11）：`linux-x64` tag 与 Windows 隔离，Launcher/manifest/bundle/Precache
+    `run --manifest`/错误平台回退只跑一次全部通过（`WSL_E2E_ALL_OK`）。
+- **与原文的偏差（实测后调整）**：
+  1. **launcher 默认改直跑，Precache 改为显式 opt-in**（`RAKUPM_PRECACHE=<客户端路径|1>`；未设置/`0`/
+     `PRECACHE_DISABLE=1` 直跑）。原因：真实 Rakuish 实测 `run --manifest` 脚本子进程模式 warm 中位
+     2.0 s，直跑 launcher 1.1 s（shim 0.4–0.5 s + worker spawn 新 raku 子进程，preload 无法传递给子进程），
+     属于风险 #8 所述场景；保留 opt-in 供 eval/预热/后续优化，默认避免负收益。
+  2. **Rakuish 补 `META6.json` 的 `raku-pm.precache` 扩展**（entry=Tier1、preload 3 模块、isolation=auto、
+     warm=true，版本 `1.35.2`），避免安装期 `auto` 退化为全量 provides 预编译（近百模块、冷编译很慢）。
+  3. RakuPM `check` 保留为作者侧 META6 预检（非静态分析），`lint/fmt/preflight --lint` 委托 Reku；
+     `raku-pm fmt/lint` 目标为 Reku 1.6.0 `--json` 契约。
+  4. 契约文档与 fixture：`raku-pm/docs/precomp-manifest-contract.md`、`raku-pm/docs/fixtures/precomp-manifest.{valid,platform-mismatch}.json`。
+  5. Precache `Preload` 在 Windows 下对默认 `reku` 的 `.bat/.ps1` 启动器增加解析（取包装的 `.raku` 直接执行）。

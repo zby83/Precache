@@ -22,6 +22,7 @@ use JSON::Fast;
 my $port  = @*ARGS[0].Int;
 my $token = @*ARGS[1] // '';
 my $preload-csv = @*ARGS[2] // '';
+my @child-inc = @*ARGS[3..*].map(*.Str).grep(*.chars).List;
 
 # M6 预加载：按 daemon 传来的清单 require；失败不致命（G5），随 worker-hello 回传。
 my @preloaded;
@@ -46,13 +47,36 @@ class Capture {
     method flush(--> Bool:D) { True }
 }
 
-#| script 请求：spawn 子进程 `raku <script> <args…>`，原样回传 stdout/stderr/exit。
-#| stdin 透传不做（worker 协议帧里没有 stdin 流；直跑带 stdin 的用法走降级）。
-sub run-script($sock, Int $id, Str:D $path, @args --> Int) {
-    my $p = run($*EXECUTABLE, $path, @args>>.Str.List, :out, :err);
-    my $o = $p.out.slurp;
-    my $e = $p.err.slurp;
-    my $code = $p.exitcode;
+#| script 请求：spawn 子进程 `raku [-I<child-inc>…] <script> <args…>`，原样回传
+#| stdout/stderr/exit；cwd / stdin（run-manifest 客户端管道输入）按请求透传。
+sub run-script($sock, Int $id, Str:D $path, @args, Str :$cwd = '', Str :$stdin = '' --> Int) {
+    my @inc-flags = @child-inc.map({ '-I' ~ $_ }).List;
+    my @cmd = ($*EXECUTABLE.Str, |@inc-flags, $path, |@args>>.Str.List);
+    my $o = ''; my $e = ''; my $code = 0;
+    if $stdin.chars {
+        my $old-cwd = $*CWD;
+        my Bool $changed = False;
+        if $cwd.chars && $cwd.IO.d { try { chdir($cwd); $changed = True } }
+        my $p = Proc::Async.new(:w, |@cmd);
+        my @ob; my @eb;
+        $p.stdout.tap(-> $c { @ob.push($c) });
+        $p.stderr.tap(-> $c { @eb.push($c) });
+        my $pstart = $p.start;
+        $p.print($stdin);
+        $p.close-stdin;
+        my $res = try { await $pstart };
+        $code = ($res.defined && $res ~~ Proc) ?? $res.exitcode !! -1;
+        $o = @ob.join; $e = @eb.join;
+        try { chdir($old-cwd.Str) } if $changed;
+    }
+    else {
+        my %opts = (:out, :err);
+        %opts<cwd> = $cwd if $cwd.chars && $cwd.IO.d;
+        my $p = run(|@cmd, |%opts);
+        $o = $p.out.slurp;
+        $e = $p.err.slurp;
+        $code = $p.exitcode;
+    }
     $sock.write(encode-frame(%( op => 'chunk', id => $id, stream => 'out', data => $o ))) if $o.chars;
     $sock.write(encode-frame(%( op => 'chunk', id => $id, stream => 'err', data => $e ))) if $e.chars;
     $sock.write(encode-frame(%( op => 'done', id => $id, exit_code => $code, err => '' )));
@@ -86,7 +110,8 @@ loop {
             )));
             next;
         }
-        run-script($sock, $req-id, $path, @args);
+        run-script($sock, $req-id, $path, @args,
+                   :cwd(($req<cwd> // '').Str), :stdin(($req<stdin> // '').Str));
         next;
     }
     next unless $op eq 'eval';

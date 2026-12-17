@@ -1,5 +1,35 @@
 # Changes
 
+## 0.9.0 - 2026-12-17
+
+- **工具链整合 Phase 3：消费 RakuPM 预编译 manifest + `precache run --manifest`**
+  - 新增 `Precache::Manifest`：独立 manifest 校验器（不依赖 RakuPM 模块）——
+    schema=1/必须字段、平台五键（raku/moar/backend/os/arch）与 tag 匹配、
+    `bundle_id` 可复算、bundle 所在 `<platform.tag>` 目录一致、`precomp_ok=false`
+    拒绝、`provides.*.precomp` 文件与 precomp include 目录存在性；失败返回
+    `code`（`manifest_missing` / `manifest_corrupt` / `manifest_platform` /
+    `manifest_bundle_id` / `manifest_no_precomp` / `precomp_missing` 等）不 die。
+  - `Precache::Preload` 新增 `raku-pm-manifest` 来源（`PRECACHE_MANIFEST` 或
+    `precache.json` 的 `manifest` / `precache.manifest` / `raku-pm.manifest`），
+    优先级保持：`PRECACHE_PRELOAD` > `precache.json preload` > `reach` > manifest > none；
+    返回 manifest 摘要 + include（bundle 的 `precomp/lib`）。
+  - `precache run --manifest <path> -- <entry-script> [args...]`：
+    - shim 解析参数并请求 daemon 新 op `run-manifest`；daemon 不在/协议错/busy/
+      manifest 无效/worker 无法启动时透明直跑 `raku <entry> [args]`，保留 exit code，
+      只执行一次（校验阶段的 fallback 与执行阶段严格区分）。
+    - daemon 校验 manifest → 合并全局与 manifest preload → 按 isolation（auto 取
+      manifest 提示，非法回落 shared）复用/启动 worker；worker argv 带 manifest
+      include（`-I`）与 preload CSV，子进程继承 cwd、stdin 管道、参数与退出码。
+    - worker 执行中超时/异常退出返回 124/70，不重复执行脚本副作用；metrics 记录
+      `op=run-manifest`（bundle_id/package/platform/exit_code/total_ms/reason）。
+  - status op 增加 `bundles` 摘要（bundle_id/package/version/platform/preload_count/
+    hits/failures/last_reason）与 `manifest_workers` 数；doctor 展示 preload 的
+    bundle 摘要与 bundles 行；`--why` 增加 manifest/precomp/worker/timeout 等原因归因。
+  - worker 脚本子进程支持 cwd 与 stdin（Proc::Async `:w`）透传。
+  - 测试：新增 `t/12-manifest-run.rakutest`（64 断言：校验器 17 + Preload 10 +
+    e2e/参数空格中文/cwd/stdin/exit 42/exit 3/重复请求/status/doctor/G5 回退只跑一次）；
+    原有 t/01–t/11（226 断言）回归全绿。
+
 ## 0.8.1 - 2026-12-16
 
 - **doctor preload 摘要计数修复**：`Precache::Doctor::check` 对 `reach.unresolved`
