@@ -83,10 +83,9 @@
 - **S4 launcher 接线** ✅：bash/.bat/.ps1 opt-in 分派到 `precache exec --manifest
   --direct`；默认仍直跑；`t/precomp-install.t` 与模板测试更新。
 - **S5 真实 Rakuish 端到端与基准** ✅：见 §5。
-- **S6 收口** ✅：版本/Changes/README/HANDOFF 更新；RakuPM `t/*.t` 108 套全绿；
-  Precache `t/01–t/13` 全绿；WSL（FedoraLinux-45）抽测 Precache `t/13`
-  38/38、RakuPM `t/precomp-profiles` 14/14。注：RakuPM 1.14.0 已提交的
-  `xt/41` 基线未在本次改动后重跑（本次仅改 ShellTemplates 模板与 Precomp 计划字段）。
+- **S6 收口** ✅：版本/Changes/README/HANDOFF 更新；RakuPM `t/*.t` 108 套与
+  `xt/41` 套全绿；Precache `t/01–t/13` 全绿；WSL（FedoraLinux-45）抽测
+  Precache `t/13` 38/38、RakuPM `t/precomp-profiles` 14/14。
 
 ## 4. 验收矩阵
 
@@ -119,7 +118,7 @@ match=`["-e", {bind:"code"}]` exact、preload 继承 3 模块、isolation=shared
 | `-e 'ls'`（Tier1 不接） | adapter fallback → 直跑一次，输出/exit 与直跑一致 |
 | 默认 launcher（未设 `RAKUPM_PRECACHE`） | 仍直跑，输出 `Out[1] = 2` |
 | status | `hits=12 failures=2 profile_workers=1 last=profile_fallback`，bundle preload_count=3 |
-| 测试 | Precache t/01–t/13 全绿（t/10 修 Windows 环境变量泄漏后 16/16）；RakuPM t/108 套全绿；Rakuish t/128 28/28，t/51/53/37/125 全绿；WSL 抽测 t/13 38/38 + precomp-profiles 14/14 |
+| 测试 | Precache t/01–t/13 全绿（t/10 修 Windows 环境变量泄漏后 16/16）；RakuPM t/108 套 + xt/41 套全绿；Rakuish t/128 28/28，t/51/53/37/125 全绿；WSL 抽测 t/13 38/38 + precomp-profiles 14/14 |
 
 结论：相对直跑 launcher，热路径约 **1.86×** 提速（省约 0.44 s/次）；冷启动
 5.3 s 约需 12 次调用回本；失败/不接输入/进程级退出均只回退直跑一次，worker
