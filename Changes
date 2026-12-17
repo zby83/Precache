@@ -1,5 +1,14 @@
 # Changes
 
+## 0.10.2 - 2026-12-17
+
+- **清理 `zef install .` 测试输出噪音**
+  - `t/05-m1.rakutest`：`-e2.0` 降级用例捕获子进程 stdout/stderr（按二进制读取），
+    不再把 Raku 的 `Useless use of constant value 2.0` 警告漏到测试输出。
+  - `t/10-cleanup.rakutest`：Windows 清理 autostart daemon 时捕获 `taskkill` / `powershell`
+    输出并按二进制读取，不再出现 `ERROR: The process ... not found.`，也避免中文 Windows
+    GBK 错误输出触发 `Malformed UTF-8`。
+  - 验收：Windows `zef install .` 测试输出干净；`t/05` 21 断言、`t/10` 16 断言通过。
 ## 0.10.1 - 2026-12-17
 
 - **Linux 兼容修复（`raku-pm install .` 全绿，13 套 328 断言）**

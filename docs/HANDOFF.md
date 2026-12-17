@@ -1,6 +1,14 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.10.1** · 2026-12-17
+**当前版本：0.10.2** · 2026-12-17
+
+## v0.10.2 / 测试输出清理（2026-12-17）
+
+- `t/05-m1`：`-e2.0` 降级用例捕获子进程 stdout/stderr（`:bin`），消除 Raku `Useless use of
+  constant value 2.0` 安装测试噪音。
+- `t/10-cleanup`：Windows 清理时捕获 `taskkill` / `powershell` 输出（`:bin` 读取），
+  消除 `ERROR: The process ... not found.` 与中文 Windows GBK 导致的 `Malformed UTF-8`。
+- 验收：Windows `zef install .` 输出干净；`t/05` 21、`t/10` 16 断言通过。
 
 ## v0.10.1 / Linux 兼容修复（2026-12-17）
 

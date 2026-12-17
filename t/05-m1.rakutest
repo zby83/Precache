@@ -94,7 +94,9 @@ ok runtime-file.e, 'daemon 写出 runtime.json';
 
 # ---- 非 -e 形态：降级直跑（M1 只接 -e）--------------------------------------
 {
-    my $p = run($exe, $shim, '-e2.0');
+    my $p = run($exe, $shim, '-e2.0', :out, :err);
+    $p.out.slurp(:close, :bin);
+    $p.err.slurp(:close, :bin);
     is $p.exitcode, 0, '非 -e 两参数形态 → 降级 raku（-e2.0 合法语法，M1 走降级）';
 }
 
