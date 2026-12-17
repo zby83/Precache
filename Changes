@@ -1,5 +1,19 @@
 # Changes
 
+## 0.10.0 - 2026-12-17
+
+- **语义 profile 通用接入：`precache exec` + manifest profiles + profile worker（Rakuish 首个用例）**
+  - `Precache::Manifest`：校验 manifest `profiles`（adapter module 在 provides、handler/protocol/isolation/match.argv 合法）；
+    `profiles` 非空时纳入 `bundle-id`（无 profiles 旧 bundle_id 不变）；导出声明式 `match-profile(%m, @argv)`
+    （字面量 / `{bind}`，默认 exact）。
+  - 新增 `Precache::ProfileWorker`：通用常驻 profile worker；bootstrap 编译期 `use <adapter>` 绑定 handler，
+    接收 `profile-exec` 请求（profile/argv/binds/cwd/client_tty/timeout），只回传适配器结构化结果
+    `fallback` 或 `chunk(out/err)+done(exit)`；适配器自行捕获输出，协议层不再替它解析业务。
+  - daemon：`eval-manifest` POC 替换为通用 `profile-exec` op（校验→match→按 adapter/预加载路径复用 worker 池→超时/异常清理→metrics/status/doctor 记录 hits/failures/profile_workers）；`run-manifest` 保持兼容。
+  - shim：新增 `precache exec --manifest <path> [--direct <entry-script>] -- <argv...>`：命中 profile 走 worker；
+    无匹配/坏 manifest/worker 失败/adapter fallback/daemon 不在/`PRECACHE_DISABLE=1` → 用 `raku <direct-script> <argv...>` 直跑一次（G5）。
+  - 新增 `t/13-profile-exec.rakutest`（38 断言：manifest 校验、match、e2e 命中/fallback/直跑一次/metrics/status/doctor）。
+  - shim autostart 改为轮询重试（最多 ~8s），避免冷启动/机器繁忙时 2s 固定等待误判失败；`t/10-cleanup` 显式置 `PRECACHE_IDLE_EXIT_S=0`。
 ## 0.9.0 - 2026-12-17
 
 - **工具链整合 Phase 3：消费 RakuPM 预编译 manifest + `precache run --manifest`**

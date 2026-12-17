@@ -1,6 +1,24 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.9.0** · 2026-12-17
+**当前版本：0.10.0** · 2026-12-17
+
+## v0.10.0 / 语义 profile 通用接入（2026-12-17）
+
+- `Precache::Manifest`：校验 manifest `profiles`（adapter module 在 provides、handler/protocol/
+  isolation/match.argv 合法），profiles 非空时纳入 `bundle_id`（无 profiles 旧值不变）；
+  导出 `match-profile(%m, @argv)`（字面量 / `{bind}`，默认 exact）。
+- 新增 `Precache::ProfileWorker`：通用 profile worker；bootstrap 编译期 `use <adapter>` 绑定
+  Callable；协议 v1 返回 `fallback` 或 `chunk(out/err)+done(exit)`，不解析业务语义。
+- daemon 新增 `profile-exec` op（替换 POC `eval-manifest`）：manifest 校验 → match →
+  按 adapter/include 复用或启动 worker → 超时/异常清理 → metrics/status/doctor；
+  `run-manifest`（脚本入口）继续保留。
+- shim 新增 `precache exec --manifest <path> [--direct <entry-script>] -- <argv...>`：
+  命中走 worker；未命中/坏 manifest/adapter fallback/worker 失败/daemon 不在/
+  `PRECACHE_DISABLE=1` → 用 `raku <direct-script> <argv...>` 直跑一次（G5）。
+- 首例 Rakuish `tier1-eval`（`Rakuish::Precache::exec-profile`）：warm 中位约 0.50 s，
+  输出/exit 与直跑一致，`ls` 等非 Tier1 输入与 tty 客户端回退直跑。
+- 新增 `t/13-profile-exec.rakutest`（38 断言）；路线图与基准见
+  `docs/SEMANTIC-PROFILE-ROADMAP.md`。
 
 ## v0.9.0 / 工具链整合 Phase 3（2026-12-17）
 

@@ -106,6 +106,7 @@ my Int $started-at = time;       # uptime 计算
 my Int $last-request-at = time;  # 空闲自杀计时基准（任何连接都算活动）
 my %bundles;            # bundle_id => summary（给 status/doctor 展示）
 my %manifest-workers;   # key => worker（按 manifest + preload + mode 复用）
+my %profile-workers;    # key => worker（语义 profile：编译期绑定适配 Callable）
 
 sub spawn-worker(:@inc-dirs = @preload-inc, Str :$preloads = $preload-csv,
                  Str :$install-root = '', :@child-inc = () --> Hash) {
@@ -141,6 +142,55 @@ sub spawn-worker(:@inc-dirs = @preload-inc, Str :$preloads = $preload-csv,
 
 sub safe-spawn(*%args --> Hash) { $spawn-lock.protect({ spawn-worker(|%args) }) }
 
+#| 语义 profile worker：启动一个 bootstrap 脚本，在编译期 use 适配模块并绑定
+#| Callable（POC：Rakuish::Precache::eval-tier1 + Precache::ProfileWorker）。
+sub spawn-profile-worker(Str:D $adapter, @inc-dirs, Str :$install-root = '' --> Hash) {
+    die "bad adapter name: $adapter" unless $adapter ~~ /^ <[A..Z a..z _]> <[A..Z a..z 0..9 _ -]>*
+        [ '::' <[A..Z a..z _]> <[A..Z a..z 0..9 _ -]>* ]* '::' <[A..Z a..z _]> <[A..Z a..z 0..9 _ -]>* $/;
+    my $idx = $adapter.rindex('::');
+    my Str $mod = $adapter.substr(0, $idx);
+    my Str $meth = $adapter.substr($idx + 2);
+    my $pre-lib = $?FILE.IO.parent.parent.add('lib').absolute.Str;
+    my $pdir = precache-root.add('profiles');
+    try { $pdir.mkdir unless $pdir.e };
+    my Str $boot = $pdir.add("boot-{$*PID}-" ~ (now * 1000000).Int ~ '.raku').absolute.Str;
+    $boot.IO.spurt(
+        "use {$mod};\nuse Precache::ProfileWorker;\n"
+        ~ "Precache::ProfileWorker::serve(&{$mod}::{$meth}, "
+        ~ q{port => @*ARGS[0].Int, token => (@*ARGS[1] // ''), adapter => '} ~ $adapter ~ q{');} ~ "\n",
+        :enc('utf8'));
+    my @argv = ($raku, '-I' ~ $pre-lib, |@inc-dirs.map({ '-I' ~ $_ }),
+                $boot, $wport.Str, $token);
+    my $old-lib = %*ENV<RAKULIB>;
+    if $install-root.chars {
+        %*ENV<RAKULIB> = 'inst#' ~ $install-root
+            ~ (($old-lib // '').chars ?? ',' ~ $old-lib !! '');
+    }
+    my $proc = Proc::Async.new(|@argv);
+    try $proc.start;
+    loop {
+        my $conn = $wserver.accept;
+        my $rd = FrameReader.new(sock => $conn);
+        my $f = $rd.next-frame;
+        if $f.defined && ($f<op> // '') eq 'worker-hello'
+           && ($f<token> // '') eq $token {
+            my %w = %( sock => $conn, rd => $rd, proc => $proc,
+                       pid => ($f<pid> // 0).Int,
+                       preloaded => @($f<preloaded> // ()).map(*.Str).List,
+                       preload_failed => @($f<preload_failed> // ()).map(*.Str).List );
+            if $install-root.chars {
+                if $old-lib.defined { %*ENV<RAKULIB> = $old-lib } else { %*ENV<RAKULIB>:delete }
+            }
+            return %w;
+        }
+        try $conn.close;
+    }
+}
+
+sub safe-spawn-profile(Str:D $adapter, @inc-dirs, Str :$install-root = '' --> Hash) {
+    $spawn-lock.protect({ spawn-profile-worker($adapter, @inc-dirs, :$install-root) })
+}
+
 sub kill-worker(%w --> Nil) {
     try { %w<proc>.kill if (%w<proc> // Nil).defined }
     try { %w<sock>.close if (%w<sock> // Nil).defined }
@@ -160,7 +210,12 @@ sub relay-to-client($conn, %w, Int $timeout-ms --> Str) {
             my $f = %w<rd>.next-frame;
             unless $f.defined { $res = 'died'; last }
             try { $conn.write(encode-frame($f)) unless $abandoned }
-            last if ($f<op> // '') eq 'done';
+            my Str $fop = ($f<op> // '').Str;
+            if $fop eq 'fallback' {
+                $res = 'fallback';
+                last;
+            }
+            last if $fop eq 'done';
         }
         $result.keep($res);
     });
@@ -329,6 +384,112 @@ sub handle-run-manifest($conn, %req --> Nil) {
     }
 }
 
+#| 通用语义 profile-exec（Precache 侧，不含项目业务）：
+#| manifest 校验 → 声明式 match.argv 命中 profile → 编译期绑定 adapter 的 worker →
+#| adapter 返回结构化 fallback / out+err+exit → 转发给 shim。
+sub handle-profile-exec($conn, %req --> Nil) {
+    my $id = (%req<id> // 0).Int;
+    my Str $mpath = (%req<manifest> // '').Str;
+    my @argv = @(%req<argv> // ()).map(*.Str).List;
+    my Str $cwd = (%req<cwd> // '').Str;
+    my Bool $ctty = ?(%req<client_tty> // False);
+    my Int $timeout = (%req<timeout_ms> // 30000).Int;
+    $timeout = 30000 if $timeout <= 0;
+    my $t0 = now;
+
+    my %v = validate-manifest-file($mpath.IO);
+    my $stat := bundle-stat-for(%v, $mpath);
+    my sub fail-fallback(Str $code-name, Str $reason) {
+        $stat<failures>++; $stat<last_reason> = $code-name; $degraded-count++;
+        Precache::Metrics::append(%( op => 'profile-exec', bundle_id => (%v<bundle_id> // ''),
+            package => (%v<package> // ''), platform => (%v<platform> // ''),
+            profile => '', exit_code => 0, total_ms => ((now - $t0) * 1000).Int,
+            degraded => True, reason => $code-name ));
+        send-fallback($conn, $id, $code-name, $reason);
+    }
+    unless %v<ok> {
+        fail-fallback((%v<code> // 'manifest_invalid').Str, (%v<reason> // 'invalid').Str);
+        return;
+    }
+    my %match = match-profile(%v<manifest>, @argv);
+    unless %match<ok> {
+        fail-fallback('no_profile_match', 'argv 未匹配 manifest profiles');
+        return;
+    }
+    my Str $pname = %match<name>.Str;
+    my %prof = %(%match<profile> // %());
+    my %ad = %(%prof<adapter> // %());
+    my Str $adapter = (%ad<module> // '').Str ~ '::' ~ (%ad<handler> // '').Str;
+    $stat<hits>++;
+    my @inc-dirs = @(%v<include> // ()).map(*.Str).List;
+    my Str $key = $mpath ~ "\0" ~ $pname ~ "\0" ~ $adapter ~ "\0" ~ @inc-dirs.join("\x1f");
+    my %w;
+    if %profile-workers{$key}:exists {
+        %w = %profile-workers{$key};
+    }
+    else {
+        try {
+            %w = safe-spawn-profile($adapter, @inc-dirs, install-root => (%v<install-root> // '').Str);
+            %profile-workers{$key} = %w;
+            CATCH { default { %w = %() } }
+        }
+    }
+    if !%w.defined || !%w.elems {
+        fail-fallback('profile_worker_failed', "profile worker 无法启动（{$adapter}）");
+        return;
+    }
+    my $payload = encode-frame(%(
+        op => 'profile-exec', id => $id, profile => $pname, argv => [@argv],
+        binds => (%match<binds> // %()), cwd => $cwd, client_tty => $ctty,
+        timeout_ms => $timeout,
+    ));
+    my Bool $sent = False;
+    for 1..2 -> $attempt {
+        my $okw = try { %w<sock>.write($payload); True } // False;
+        if $okw { $sent = True; last }
+        kill-worker(%w);
+        %profile-workers{$key}:delete;
+        try {
+            %w = safe-spawn-profile($adapter, @inc-dirs, install-root => (%v<install-root> // '').Str);
+            %profile-workers{$key} = %w;
+            CATCH { default { %w = %() } }
+        }
+    }
+    unless $sent {
+        fail-fallback('profile_worker_failed', "profile worker 写入失败（{$adapter}）");
+        return;
+    }
+    my $res = relay-to-client($conn, %w, $timeout);
+    my Int $total-ms = ((now - $t0) * 1000).Int;
+    if $res eq 'timeout' {
+        send-done($conn, $id, 124, "超时（>{$timeout} ms），已强杀 worker");
+        $stat<failures>++; $stat<last_reason> = 'timeout'; $degraded-count++;
+        Precache::Metrics::append(%( op => 'profile-exec', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, profile => $pname,
+            exit_code => 124, total_ms => $total-ms, degraded => True, reason => 'timeout' ));
+        kill-worker(%w); %profile-workers{$key}:delete;
+    }
+    elsif $res eq 'died' {
+        send-done($conn, $id, 70, 'profile worker 异常退出');
+        $stat<failures>++; $stat<last_reason> = 'worker_died'; $degraded-count++;
+        Precache::Metrics::append(%( op => 'profile-exec', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, profile => $pname,
+            exit_code => 70, total_ms => $total-ms, degraded => True, reason => 'worker_died' ));
+        kill-worker(%w); %profile-workers{$key}:delete;
+    }
+    elsif $res eq 'fallback' {
+        $stat<failures>++; $stat<last_reason> = 'profile_fallback'; $degraded-count++;
+        Precache::Metrics::append(%( op => 'profile-exec', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, profile => $pname,
+            exit_code => 0, total_ms => $total-ms, degraded => True, reason => 'profile_fallback' ));
+    }
+    else {
+        $stat<last_reason> = '';
+        Precache::Metrics::append(%( op => 'profile-exec', bundle_id => %v<bundle_id>,
+            package => %v<package>, platform => %v<platform>, profile => $pname,
+            exit_code => 0, total_ms => $total-ms, degraded => False ));
+    }
+}
 sub serve-client($conn, FrameReader $rd --> Nil) {
     $conn.write(encode-frame(%( op => 'ack', proto => PROTO-VERSION )));
     loop {
@@ -341,6 +502,10 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
         }
         if $op eq 'run-manifest' {
             handle-run-manifest($conn, $req);
+            next;
+        }
+        if $op eq 'profile-exec' {
+            handle-profile-exec($conn, $req);
             next;
         }
         unless $op eq 'eval' | 'script' {
@@ -467,6 +632,7 @@ sub handle-status($conn, FrameReader $rd --> Nil) {
                             reason   => (%preload<reason> // '').Str ),
         bundles       => [%bundles.values],
         manifest_workers => %manifest-workers.elems,
+        profile_workers => %profile-workers.elems,
     );
     try $conn.write(encode-frame(%info));
     try $conn.close;
@@ -569,7 +735,8 @@ loop {
             kill-worker($shared) if $shared.defined;
             kill-worker($pending) if $pending.defined;
             kill-worker($_) for %manifest-workers.values;
-            $shared = Nil; $pending = Nil; %manifest-workers = ();
+            kill-worker($_) for %profile-workers.values;
+            $shared = Nil; $pending = Nil; %manifest-workers = (); %profile-workers = ();
         };
         try runtime-file.unlink if runtime-file.e;
         # 直接 exit：阻塞在 accept 上的 supervisor 线程不挡进程退出（exit 是硬退出）
@@ -592,7 +759,8 @@ $state-lock.protect: {
     kill-worker($shared) if $shared.defined;
     kill-worker($pending) if $pending.defined;
     kill-worker($_) for %manifest-workers.values;
-    $shared = Nil; $pending = Nil; %manifest-workers = ();
+    kill-worker($_) for %profile-workers.values;
+    $shared = Nil; $pending = Nil; %manifest-workers = (); %profile-workers = ();
 };
 try runtime-file.unlink if runtime-file.e;
 say "precache-daemon exited pid=$*PID";

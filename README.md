@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.9.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.10.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -10,7 +10,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
 
-## 状态（v0.9.0：工具链整合 Phase 3 完成）
+## 状态（v0.10.0：语义 profile 接入 + 工具链整合 Phase 3）
 
 | 项 | 状态 |
 | :--- | :--- |
@@ -26,6 +26,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | 缓存快照 | ✅ M4：`Precache::Snapshot` + `bin/precache-snapshot`（create / restore / list / gc；内容摘要 + 路径键 + 版本 三键匹配才铺开） |
 | 预加载管线（M6 消费侧） | ✅ `Precache::Preload`：env(`PRECACHE_PRELOAD`) > `precache.json` preload > `reach`（调 `reku reach`）> RakuPM manifest 四源；`confidence != certain` 退化全量；worker 起时 `require` 预加载；doctor / status op 展示 |
 | RakuPM manifest + `run --manifest`（v0.9.0） | ✅ `Precache::Manifest` 校验（平台五键/tag、`bundle_id` 复算、provides.precomp 文件、bundle 目录 tag）；`precache run --manifest <path> -- <entry> [args...]` → daemon `run-manifest` op；worker 带 `-I<include>` + preload CSV，cwd/stdin/exit 语义一致；校验失败/daemon 不在透明直跑且不重复副作用；status/doctor 展示 `bundles`（bundle_id/package/platform/preload/hits/failures） |
+| 语义 profile + `precache exec`（v0.10.0） | ✅ `Precache::Manifest` 校验/匹配 `profiles`（声明式 `match.argv`、`{bind}`、adapter 必须在 provides、profiles 纳入 bundle_id）；新增 `Precache::ProfileWorker`（bootstrap 编译期 `use <adapter>` 绑定 handler，结构化 fallback / out+err+exit）；daemon `profile-exec` 常驻 worker 池/超时/清理；`precache exec --manifest <path> --direct <entry> -- <argv...>` 命中走语义 worker，未命中/失败/adapter fallback 只直跑一次（G5）；status/doctor/metrics 展示 `profile_workers`/hits/failures/last_reason |
 
 ## 快速开始（M1）
 

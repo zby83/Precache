@@ -1,0 +1,218 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Proto;
+use Precache::Manifest;
+use Precache::Doctor;
+use JSON::Fast;
+
+# 语义 profile 接入（Rakuish 首个用例的通用底座）：
+#   manifest profiles 校验 + match-profile 单元；
+#   `precache exec --manifest <path> --direct <script> -- <argv...>` e2e：
+#   命中 profile → daemon profile-exec → 编译期绑定 adapter worker → 结构化 out/err/exit；
+#   adapter fallback / 无匹配 / daemon 不在 → 只直跑原命令一次（G5）。
+
+my $tmp = $*TMPDIR.add("precache-profile-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+my $shim = $root.add('bin').add('precache').absolute.Str;
+my $started-daemon;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+END {
+    try { $started-daemon.kill if $started-daemon.defined };
+    try { rm-tree($tmp) };
+    %*ENV<PRECACHE_HOME>:delete;
+    %*ENV<PRECACHE_DISABLE>:delete;
+}
+
+# ---------- 夹具：bundle + adapter 模块 ----------
+my $prefix = $tmp.add('prefix');
+my $target = $prefix.add('tgt');
+$target.add('site').mkdir(:parents);
+my $plat = current-platform();
+my $src-digest = 'sha1:' ~ ('c' x 40);
+my $deps-digest = 'sha1:' ~ ('d' x 40);
+my $bundle = $prefix.add('precomp').add($plat<tag>).add('PcProf-1.0.0-' ~ $src-digest.substr(5, 8));
+$bundle.add('precomp/lib').mkdir(:parents);
+my $adapter-src = q:to/RAKU/;
+unit module PcProf;
+our sub exec-profile(%req --> Hash) is export {
+    my Str $code = (%req<binds><code> // '').Str;
+    return %( fallback => True, reason => 'test_fallback' ) if $code eq 'fallback';
+    return %( fallback => False, exit => 7, out => '', err => "bad\n" ) if $code eq 'err';
+    return %( fallback => False, exit => 0, out => "PROF:{$code}\n", err => '' );
+}
+RAKU
+$bundle.add('precomp/lib/PcProf.rakumod').spurt($adapter-src, :enc('utf8'));
+my $mf = $bundle.add('manifest.json');
+sub make-manifest(:$profiles = True, :$bad-adapter = False) {
+    my %profiles = $profiles ?? %(
+        'demo-eval' => %(
+            adapter => %( module => ($bad-adapter ?? 'No::Such::Adapter' !! 'PcProf'),
+                          handler => 'exec-profile' ),
+            protocol => 1,
+            match => %( argv => ['-e', %( bind => 'code' )], exact => True ),
+            preload => ['PcProf'], isolation => 'shared', warm => False,
+        ),
+    ) !! %();
+    my %m = %(
+        schema => 1, package => 'PcProf', version => '1.0.0', auth => 'demo:test',
+        platform => $plat.clone,
+        install_root => $target.add('site').absolute.Str,
+        source_digest => $src-digest, deps_digest => $deps-digest,
+        entry => 'lib/PcProf.rakumod', mode => 'eval', preload => ['PcProf'],
+        isolation => 'shared',
+        provides => %( 'PcProf' => %( source => 'lib/PcProf.rakumod', precomp => 'precomp/lib/PcProf.rakumod' ) ),
+        bins => [], precomp_include => 'precomp/lib', precomp_ok => True,
+        created_at => '2026-12-17T00:00:00Z',
+    );
+    %m<profiles> = %profiles if %profiles.elems;
+    %m<bundle_id> = bundle-id(%m);
+    %m;
+}
+my %valid = make-manifest();
+$mf.spurt(to-json(%valid, :sorted-keys), :enc('utf8'));
+
+# ---------- 单元：manifest profiles 校验 + match-profile ----------
+{
+    my %v = validate-manifest-file($mf);
+    ok %v<ok>, '带 profiles 的 manifest 校验通过';
+    is %v<profiles>.keys.join(','), 'demo-eval', 'profiles 摘要';
+    my %bad = make-manifest(:bad-adapter(True));
+    is validate-manifest-hash(%bad, :path($mf))<code>, 'manifest_profile',
+       'adapter 模块不在 provides → 拒绝';
+    my %nop = make-manifest(:profiles(False));
+    is bundle-id(%nop), bundle-id(make-manifest(:profiles(False))), '无 profiles bundle_id 稳定';
+    isnt bundle-id(%nop), bundle-id(%valid), 'profiles 纳入 bundle_id';
+
+    my %m1 = match-profile(%valid, ['-e', '1+1']);
+    ok %m1<ok>, 'match-profile: [-e, 1+1] 命中';
+    is %m1<name>, 'demo-eval', '命中 profile 名';
+    is %m1<binds><code>, '1+1', 'bind code=1+1';
+    nok match-profile(%valid, ['-e', '1+1', 'extra'])<ok>, 'exact: 多一个参数不命中';
+    nok match-profile(%valid, ['--version'])<ok>, 'argv 不匹配不命中';
+    nok match-profile(%nop, ['-e', '1+1'])<ok>, '无 profiles 不命中';
+}
+
+# ---------- e2e ----------
+my $home = $tmp.add('home');
+$home.mkdir;
+%*ENV<PRECACHE_HOME> = $home.Str;
+runtime-file.unlink if runtime-file.e;
+preload-file.unlink if preload-file.e;
+metrics-file.unlink if metrics-file.e;
+my $daemon = Proc::Async.new($exe, $daemon-script);
+$started-daemon = $daemon;
+my $ddone = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 25 { sleep 0.2 }
+ok runtime-file.e, 'daemon 写出 runtime.json';
+
+my $counter = $tmp.add('direct-count.txt');
+my $direct = $tmp.add('direct.raku');
+$direct.spurt(q:to/RAKU/.subst('__CNT__', $counter.absolute.Str), :enc('utf8'));
+my $f = '__CNT__';
+my $n = $f.IO.e ?? $f.IO.slurp.trim.Int !! 0;
+$f.IO.spurt(($n + 1).Str);
+say "DIRECT:" ~ @*ARGS.join('|');
+exit 0;
+RAKU
+
+sub shim-run(*@args, :%env = %()) {
+    my %old;
+    for %env.kv -> $k, $v { %old{$k} = %*ENV{$k}; %*ENV{$k} = $v }
+    LEAVE { for %old.kv -> $k, $v { if $v.defined { %*ENV{$k} = $v } else { %*ENV{$k}:delete } } }
+    my $p = Proc::Async.new($exe, $shim, |@args);
+    my @o; my @e;
+    $p.stdout.tap(-> $c { @o.push($c) });
+    $p.stderr.tap(-> $c { @e.push($c) });
+    my $st = $p.start;
+    my $res = try { await $st };
+    my $code = ($res.defined && $res ~~ Proc) ?? $res.exitcode !! -1;
+    %( code => $code, out => @o.join, err => @e.join );
+}
+
+# 1) 命中 profile：走常驻 worker，adapter 返回结构化 out/exit
+{
+    my %r = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $direct.absolute.Str,
+                     '--', '-e', '1+1');
+    is %r<code>, 0, 'profile 命中 exit 0';
+    is %r<out>, "PROF:1+1\n", 'profile 命中 stdout 来自 adapter 结构化 out';
+    is %r<err>, '', 'profile 命中 stderr 空';
+    nok $counter.e, 'profile 命中不执行直跑脚本';
+}
+
+# 2) adapter 返回非零 exit + stderr（不 fallback、不重复）
+{
+    my %r = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $direct.absolute.Str,
+                     '--', '-e', 'err');
+    is %r<code>, 7, 'adapter exit 7 原样返回';
+    is %r<err>, "bad\n", 'adapter err 原样回传';
+    nok $counter.e, 'adapter 非零退出不触发直跑';
+}
+
+# 3) adapter fallback → 直跑原命令一次
+{
+    my %r = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $direct.absolute.Str,
+                     '--', '-e', 'fallback');
+    is %r<code>, 0, 'adapter fallback → 直跑 exit 0';
+    like %r<out>, /'DIRECT:-e|fallback'/, '回退直跑收到原始 argv';
+    is $counter.IO.slurp.trim, '1', 'adapter fallback 只直跑一次';
+}
+
+# 4) 无 profile 匹配 → 直跑一次
+{
+    my %r = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $direct.absolute.Str,
+                     '--', '--version');
+    is %r<code>, 0, 'no_profile_match → 直跑 exit 0';
+    like %r<out>, /'DIRECT:--version'/, '无匹配直跑收到原始 argv';
+    is $counter.IO.slurp.trim, '2', '无匹配只直跑一次';
+    my @m = Precache::Metrics::read();
+    ok @m.first({ ($_<reason> // '') eq 'no_profile_match' }).defined, 'metrics 记录 no_profile_match';
+}
+
+# 5) status/doctor 展示 profile
+{
+    my $info = from-json(runtime-file.slurp);
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $st = $rd.next-frame;
+    ok $st.defined && $st<op> eq 'status', 'status 返回';
+    ok ($st<profile_workers> // 0) >= 1, 'status 显示 profile_workers';
+    my %b = @($st<bundles>).first({ ($_<bundle_id> // '') eq %valid<bundle_id> });
+    ok %b.elems > 0 && %b<hits> >= 2, 'status bundle hits 统计 profile 命中';
+    ok %b<failures> >= 1, 'status bundle failures 统计 fallback';
+    my @lines = Precache::Doctor::check();
+    ok @lines.first({ .contains('bundles:') }).defined, 'doctor 展示 bundles 段';
+    ok @lines.first({ .contains('hits=') && .contains('preload=') }).defined, 'doctor bundle 行展示 preload/hits';
+}
+
+# 6) PRECACHE_DISABLE=1 与 daemon 不在 → 直跑
+{
+    my %r = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $direct.absolute.Str,
+                     '--', '-e', '1+1', :env(%( PRECACHE_DISABLE => '1' )));
+    is %r<code>, 0, 'PRECACHE_DISABLE=1 → 直跑 exit 0';
+    like %r<out>, /'DIRECT:-e|1+1'/, 'PRECACHE_DISABLE=1 直跑原 argv';
+    is $counter.IO.slurp.trim, '3', 'DISABLE 直跑一次';
+}
+
+{
+    $daemon.kill;
+    sleep 0.6;
+    my %r = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $direct.absolute.Str,
+                     '--', '-e', '1+1');
+    is %r<code>, 0, 'daemon 不在 → 直跑 exit 0';
+    like %r<out>, /'DIRECT:-e|1+1'/, 'daemon 不在直跑原 argv';
+    is $counter.IO.slurp.trim, '4', 'daemon 不在直跑一次';
+}
+
+done-testing;

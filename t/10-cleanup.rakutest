@@ -132,7 +132,8 @@ EOF
     sleep 8;
     nok $rt.e, '空闲 4s → daemon 自杀删除 runtime.json';
     try $d.kill if $started.defined;
-    %*ENV<PRECACHE_IDLE_EXIT_S> = Nil;
+    # Windows 上 %*ENV<k> = Nil 不一定从子进程环境块移除；显式 0 = 关闭空闲自杀。
+    %*ENV<PRECACHE_IDLE_EXIT_S> = '0';
     sleep 0.5;
     %*ENV<PRECACHE_HOME> = $tmp.Str;
 }
@@ -152,7 +153,7 @@ EOF
     # autostart 的 daemon 把 listening 行写进了继承的 stdout——输出里含它 + 请求输出
     like $p.out.slurp, /'autostart-hit'/, 'AUTOSTART=1 → 自动拉起 daemon 并完成请求';
     ok $rt.e, 'autostart 后 runtime.json 存在（daemon 被拉起）';
-    %*ENV<PRECACHE_AUTOSTART> = Nil;
+    %*ENV<PRECACHE_AUTOSTART> = '0';
 
     # 收尾：杀刚拉起的 daemon（经 runtime.json 找 pid）
     if $rt.e {

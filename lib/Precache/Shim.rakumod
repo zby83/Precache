@@ -165,8 +165,118 @@ sub try-serve-manifest(Str:D $manifest, Str:D $script, @script-args, Str:D $cwd,
     }
 }
 
+#| 通用语义 profile-exec（precache exec）。返回 %(status, exit, reason, code)。
+sub try-serve-profile-exec(Str:D $manifest, @argv, Str:D $cwd, Bool :$client-tty = False --> Hash) {
+    my $rt = runtime-file;
+    return %( status => 'unreachable', reason => 'no_runtime' ) unless $rt.e;
+    my $info = try from-json($rt.slurp);
+    return %( status => 'unreachable', reason => 'no_runtime' )
+        unless $info.defined && $info ~~ Associative && ($info<port> // Nil).defined;
+    my $sock = try IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    return %( status => 'unreachable', reason => 'connect_failed' ) unless $sock.defined;
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'hello', token => ($info<token> // ''), proto => PROTO-VERSION )));
+    my $ack = $rd.next-frame;
+    return %( status => 'unreachable', reason => 'protocol_error' )
+        unless $ack.defined && ($ack<op> // '') eq 'ack';
+    my $timeout = (%*ENV<PRECACHE_TIMEOUT_MS> // '30000').Int;
+    $timeout = 30000 if $timeout <= 0;
+    $sock.write(encode-frame(%(
+        op => 'profile-exec', id => 1, manifest => $manifest,
+        argv => [@argv>>.Str], cwd => $cwd, client_tty => $client-tty,
+        timeout_ms => $timeout,
+    )));
+    loop {
+        my $f = $rd.next-frame;
+        return %( status => 'unreachable', reason => 'protocol_error' ) unless $f.defined;
+        my $op-f = $f<op> // '';
+        if $op-f eq 'chunk' {
+            my $data = $f<data> // '';
+            if ($f<stream> // 'out') eq 'err' { $*ERR.print($data) }
+            else { $*OUT.print($data) }
+            next;
+        }
+        if $op-f eq 'busy' {
+            return %( status => 'unreachable', reason => 'busy' );
+        }
+        if $op-f eq 'fallback' {
+            return %( status => 'fallback', code => ($f<code> // 'profile_fallback').Str,
+                      reason => ($f<reason> // 'profile_fallback').Str );
+        }
+        if $op-f eq 'done' {
+            my $e = $f<err> // '';
+            if $e.chars {
+                $*ERR.print($e);
+                $*ERR.print("\n") unless $e.ends-with("\n");
+            }
+            return %( status => 'done', code => 'ok', reason => '',
+                      exit => ($f<exit_code> // 1).Int );
+        }
+    }
+}
+
 #| shim 主入口：返回进程退出码（或内部 degrade 直接 exit）。
 our sub shim-main(@args --> Int:D) is export {
+    # ---- exec --manifest <path> [--direct <entry-script>] -- <argv...> ----
+    # 通用语义入口：daemon 按 manifest profiles.match.argv 命中选择常驻 profile worker；
+    # 未命中/校验失败/worker 失败/adapter fallback → 只直跑原命令一次（G5）。
+    if @args.elems >= 3 && @args[0] eq 'exec' && @args[1] eq '--manifest' {
+        my $manifest = @args[2].Str;
+        my Str $direct-script = '';
+        my $sep = -1;
+        my $i = 3;
+        while $i < @args.elems {
+            my $a = @args[$i].Str;
+            if $a eq '--' { $sep = $i; last }
+            if $a eq '--direct' && $i + 1 < @args.elems { $direct-script = @args[$i + 1].Str; $i += 2; next }
+            $i++;
+        }
+        if $sep < 0 {
+            $*ERR.say('precache exec 用法：precache exec --manifest <path> [--direct <entry-script>] -- <argv...>');
+            return 2;
+        }
+        my @argv = $sep + 1 < @args.elems ?? @args[$sep + 1 .. *].map(*.Str).List !! ();
+        my sub direct-fallback(Str $reason) {
+            Precache::Metrics::append(%( op => 'degrade', reason => $reason, degraded => True ));
+            if $direct-script.chars {
+                my $p = run($*EXECUTABLE.Str, $direct-script, |@argv);
+                exit $p.exitcode;
+            }
+            if @argv.elems >= 2 && @argv[0] eq '-e' {
+                my $p = run($*EXECUTABLE.Str, '-e', @argv[1]);
+                exit $p.exitcode;
+            }
+            $*ERR.say("precache exec: 需要 --direct <entry-script> 才能回退（{$reason}）");
+            exit 2;
+        }
+        if (%*ENV<PRECACHE_DISABLE> // '') ne '' { direct-fallback('disabled_by_env') }
+        my $mabs = $manifest.IO.is-absolute ?? $manifest.IO.absolute
+                   !! $*CWD.add($manifest).absolute;
+        direct-fallback('manifest_missing') unless $mabs.IO.f;
+        my $tty = ?(try { $*OUT.t } // False);
+        my %res = %( status => 'unreachable', reason => 'connect_failed' );
+        try {
+            %res = try-serve-profile-exec($mabs, @argv, $*CWD.Str, :client-tty($tty));
+            CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
+        }
+        if %res<status> eq 'unreachable' && autostart-daemon() {
+            # 冷启动可能超过 2s（首次编译/机器繁忙）：轮询重试最多 ~8s，仍失败则回退直跑。
+            for 1..40 {
+                sleep 0.2;
+                last unless %res<status> eq 'unreachable';
+                try {
+                    %res = try-serve-profile-exec($mabs, @argv, $*CWD.Str, :client-tty($tty));
+                    CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
+                }
+            }
+        }
+        if %res<status> eq 'done' {
+            $*OUT.flush;
+            return (%res<exit> // 0).Int;
+        }
+        direct-fallback((%res<reason> // 'connect_failed').Str);
+    }
     # ---- run --manifest <path> -- <entry> [args...]（§4.4）----
     if @args.elems >= 3 && @args[0] eq 'run' && @args[1] eq '--manifest' {
         my $manifest = @args[2].Str;
@@ -205,10 +315,13 @@ our sub shim-main(@args --> Int:D) is export {
             CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
         }
         if %res<status> eq 'unreachable' && autostart-daemon() {
-            sleep 2;
-            try {
-                %res = try-serve-manifest($mabs, $entry-abs, @eargs, $*CWD.Str, :$stdin);
-                CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
+            for 1..40 {
+                sleep 0.2;
+                last unless %res<status> eq 'unreachable';
+                try {
+                    %res = try-serve-manifest($mabs, $entry-abs, @eargs, $*CWD.Str, :$stdin);
+                    CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
+                }
             }
         }
         if %res<status> eq 'done' {
@@ -266,10 +379,13 @@ our sub shim-main(@args --> Int:D) is export {
     if $exit-code < 0 {
         # daemon 没起 → 可选自动拉起 + 重试一次；仍失败才降级
         if autostart-daemon() {
-            sleep 2;
-            try {
-                $exit-code = try-serve($req-op, $req-code, @script-args);
-                CATCH { default { $exit-code = -1; $fail-reason = .message } }
+            for 1..40 {
+                sleep 0.2;
+                last if $exit-code != -1;
+                try {
+                    $exit-code = try-serve($req-op, $req-code, @script-args);
+                    CATCH { default { $exit-code = -1; $fail-reason = .message } }
+                }
             }
         }
         if $exit-code < 0 {

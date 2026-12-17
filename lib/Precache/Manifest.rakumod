@@ -76,6 +76,8 @@ our sub bundle-id(%m --> Str:D) is export {
         provides       => (%m<provides> // %()).Hash,
         bins           => @(%m<bins> // ()).List,
     );
+    my $prof = %m<profiles>;
+    %facts<profiles> = $prof.Hash if $prof ~~ Hash && $prof.elems;
     'sha1:' ~ sha1(to-json(%facts, :sorted-keys));
 }
 
@@ -147,6 +149,39 @@ our sub validate-manifest-hash(%m, IO::Path :$path, Hash :$platform --> Hash) is
     my %prov = (%m<provides> // %());
     return fail('manifest_fields', 'manifest provides 为空或不是对象', %m)
         unless %prov ~~ Hash && %prov.elems;
+
+    # 可选 semantic profiles（profile-exec）：adapter 必须在 provides；match 为声明式 argv 模式
+    my %profiles-check;
+    if (%m<profiles> // Nil).defined {
+        my $profs = %m<profiles>;
+        return fail('manifest_profile', 'manifest profiles 不是对象', %m)
+            unless $profs ~~ Hash;
+        for $profs.kv -> $pn, $p {
+            return fail('manifest_profile', "profile {$pn} 不是对象", %m)
+                unless $p ~~ Hash;
+            my $ad = $p<adapter>;
+            return fail('manifest_profile', "profile {$pn} 缺 adapter.module/handler", %m)
+                unless $ad ~~ Hash && ($ad<module> // '') ~~ Str && ($ad<module> // '').chars
+                    && ($ad<handler> // '') ~~ Str
+                    && ($ad<handler> // '').match(/^ <[A..Z a..z _]> <[A..Z a..z 0..9 _ -]>* $/);
+            return fail('manifest_profile', "profile {$pn} adapter 模块 {$ad<module>} 不在 manifest provides 中", %m)
+                unless %prov{$ad<module>}:exists;
+            return fail('manifest_profile', "profile {$pn} protocol 不受支持（仅 1）", %m)
+                unless ($p<protocol> // 1) ~~ Int && ($p<protocol> // 1) == 1;
+            my Str $iso = ($p<isolation> // 'auto').Str;
+            return fail('manifest_profile', "profile {$pn} isolation 非法：{$iso}", %m)
+                unless $iso (elem) <auto shared recycled isolated>;
+            my $match = $p<match>;
+            return fail('manifest_profile', "profile {$pn} 缺 match.argv 模式", %m)
+                unless $match ~~ Hash && ($match<argv> // Nil) ~~ Positional && ($match<argv> // ()).elems;
+            for @($match<argv>) -> $pat {
+                return fail('manifest_profile', "profile {$pn} match.argv 元素须为字符串或 bind 描述符", %m)
+                    unless $pat ~~ Str || ($pat ~~ Hash && ($pat<bind> // '') ~~ Str && ($pat<bind> // '').chars);
+            }
+            %profiles-check{$pn.Str} = $p;
+        }
+    }
+
     my @missing;
     for %prov.kv -> $mod, $info {
         my $pc = ($info ~~ Hash ?? ($info<precomp> // '') !! '').Str;
@@ -190,10 +225,49 @@ our sub validate-manifest-hash(%m, IO::Path :$path, Hash :$platform --> Hash) is
     );
     %( ok => True, code => 'ok', reason => '', manifest => %m,
        bundle-dir => $bdir.absolute.Str, include => ($inc-dir.absolute.Str,),
-       preload => @preload, provides => %prov, bundle_id => %m<bundle_id>.Str,
+       preload => @preload, provides => %prov, profiles => %profiles-check,
+       bundle_id => %m<bundle_id>.Str,
        package => %m<package>.Str, version => %m<version>.Str,
        platform => (%p<tag> // '').Str, platform-map => %p,
        isolation => (%m<isolation> // 'auto').Str,
        install-root => (%m<install_root> // '').Str,
        summary => %summary );
+}
+
+#| 声明式 argv 匹配：按 manifest profiles 的 match.argv（字面量 Str 或 {bind:name}）。
+#| exact 默认 true；命中返回 %(ok, name, profile, binds)，否则 ok=False。
+our sub match-profile(%m, @argv --> Hash) is export {
+    my $profs = %m<profiles>;
+    return %( ok => False, name => '', profile => %(), binds => %() )
+        unless $profs ~~ Hash && $profs.elems;
+    for $profs.keys.sort -> $pn {
+        my $p = $profs{$pn};
+        next unless $p ~~ Hash;
+        my $match = $p<match>;
+        next unless $match ~~ Hash && ($match<argv> // Nil) ~~ Positional;
+        my @pat = @($match<argv>);
+        my Bool $exact = ($match<exact> // True) ?? True !! False;
+        if $exact {
+            next unless @argv.elems == @pat.elems;
+        }
+        else {
+            next unless @argv.elems >= @pat.elems;
+        }
+        my %binds;
+        my Bool $ok = True;
+        for ^@pat.elems -> $i {
+            my $want = @pat[$i];
+            my Str $got = (@argv[$i] // '').Str;
+            if $want ~~ Str {
+                unless $got eq $want { $ok = False; last }
+            }
+            elsif $want ~~ Hash && ($want<bind> // '') ~~ Str {
+                %binds{$want<bind>.Str} = $got;
+            }
+            else { $ok = False; last }
+        }
+        next unless $ok;
+        return %( ok => True, name => $pn.Str, profile => $p, binds => %binds );
+    }
+    %( ok => False, name => '', profile => %(), binds => %() );
 }
