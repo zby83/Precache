@@ -1,5 +1,16 @@
 # Changes
 
+## 0.19.0 - 2026-12-18
+
+- **新增独立 `precache status [--json]` 子命令（契约补录）**
+  - `Precache::Shim`：`precache status` 直接查询 daemon `status` op（不经 hello/不降级直跑、不写 metrics/degrade）；daemon 不在/连接失败/协议错返回结构化 `running=false` + `reason` + `runtime_present`
+  - `--json` schema `precache-status-1`（`contract-json` envelope：`schema_version: 1`、`tool: {name: "Precache", version}`、`ok`）：`home`、`running`、`runtime_present`、`reason`、`metrics` 摘要；daemon 运行时合并 daemon status 字段（`pid`/`port`/`uptime_s`/`raku_version`/`worker`/`pending`/`served`/`degraded`/`metrics_count`/`avg_ms`/`p95_ms`/`preload`/`bundles`/`manifest_workers`/`profile_workers`/`warm`）
+  - 退出码：daemon 运行 `0`；未运行 `1`（JSON 仍合法且带 `ok=false`）；未知参数 `2`（`kind=error` + error）；`--help` 打印用法
+  - 文本模式：运行时打印 status 摘要（pid/uptime/worker/served/latency/preload/bundles/warm）；未运行打印原因与本地 metrics 摘要
+  - `Precache::Contract`：`precache-version` 不再导出（仅内部使用），避免与 `Precache::Shim` 同名函数冲突；对外仍只导出 `contract-json`
+  - 版本同步：META6.json / README / Changes / roadmap → 0.19.0
+  - 测试：新增 `t/20-status.rakutest`（57 断言），覆盖无 daemon JSON/文本/--help/未知参数与真实 daemon 运行中 JSON/文本；全套 20 个测试文件通过
+
 ## 0.18.0 - 2026-12-18
 
 - **统一 JSON 契约适配（RakuBench × Datum v1）**

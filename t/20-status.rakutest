@@ -1,0 +1,139 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Paths;
+
+# v0.19.0: precache status [--json] 独立子命令（schema=precache-status-1）。
+
+my $tmp = $*TMPDIR.add("precache-status-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $home = $tmp.add('home');
+$home.mkdir;
+my $old-home = %*ENV<PRECACHE_HOME>;
+%*ENV<PRECACHE_HOME> = $home.absolute.Str;
+END {
+    if $old-home.defined { %*ENV<PRECACHE_HOME> = $old-home } else { %*ENV<PRECACHE_HOME>:delete }
+    if $tmp.d {
+        sub rm(IO::Path $d) {
+            for $d.dir -> $e { if $e.d { rm($e) } else { try $e.unlink } }
+            try $d.rmdir;
+        }
+        rm($tmp);
+    }
+}
+
+my $meta := from-json($*PROGRAM.IO.parent.parent.add('META6.json').slurp(:enc('utf8')));
+my Str $meta-version := $meta<version>.Str;
+my Str $raku := $*EXECUTABLE.absolute.Str;
+my $root := $*PROGRAM.IO.parent.parent;
+my Str $shim := $root.add('bin/precache').absolute.Str;
+my Str $daemon := $root.add('bin/precache-daemon.raku').absolute.Str;
+sub run-shim(*@args --> Hash) {
+    my $p = run $raku, $shim, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+sub check-envelope($j, Str:D $label) {
+    is $j<schema>, 'precache-status-1', "{$label}: schema=precache-status-1";
+    is $j<schema_version>, 1, "{$label}: schema_version=1";
+    is $j<tool><name>, 'Precache', "{$label}: tool.name=Precache";
+    is $j<tool><version>, $meta-version, "{$label}: tool.version=META6";
+    ok ($j<ok> === True || $j<ok> === False), "{$label}: ok 为 Bool";
+}
+
+# ---------- 1) daemon 未运行 ----------
+{
+    my %r = run-shim('status', '--json');
+    is %r<exitcode>, 1, 'no-daemon: --json exit 1';
+    my $j := from-json(%r<out>);
+    check-envelope($j, 'no-daemon');
+    is $j<kind>, 'status', 'no-daemon: kind=status';
+    nok $j<ok>, 'no-daemon: ok=false';
+    nok $j<running>, 'no-daemon: running=false';
+    nok $j<runtime_present>, 'no-daemon: runtime_present=false';
+    is $j<reason>, 'no_runtime', 'no-daemon: reason=no_runtime';
+    is $j<home>, $home.absolute.Str, 'no-daemon: home=PRECACHE_HOME';
+    ok $j<metrics> ~~ Hash, 'no-daemon: metrics 段存在';
+    is $j<metrics><count>, 0, 'no-daemon: metrics.count=0';
+}
+{
+    my %r = run-shim('status');
+    is %r<exitcode>, 1, 'no-daemon: 文本 exit 1';
+    ok %r<out>.contains('daemon 未运行'), 'no-daemon: 文本含未运行';
+    ok %r<out>.contains('no_runtime'), 'no-daemon: 文本含 reason';
+}
+{
+    my %r = run-shim('status', '--help');
+    is %r<exitcode>, 0, 'status --help exit 0';
+    ok %r<out>.contains('precache status'), 'status --help 含用法';
+}
+{
+    my %r = run-shim('status', '--json', '--bogus');
+    is %r<exitcode>, 2, 'status 未知参数 --json exit 2';
+    my $j := from-json(%r<out>);
+    check-envelope($j, 'bad-arg');
+    is $j<kind>, 'error', 'bad-arg: kind=error';
+    nok $j<ok>, 'bad-arg: ok=false';
+    ok $j<error>.contains('--bogus'), 'bad-arg: error 含参数名';
+}
+
+# ---------- 2) daemon 运行中 ----------
+{
+    runtime-file.unlink if runtime-file.e;
+    my $d = Proc::Async.new($raku, $daemon);
+    my $started = try $d.start;
+    my $up = 0;
+    if $started.defined {
+        for 1..50 {
+            if runtime-file.e {
+                my $j = try from-json(runtime-file.slurp(:enc('utf8')));
+                if $j.defined && ($j<port> // Nil).defined {
+                    my $probe = try IO::Socket::INET.new(:host<127.0.0.1>, :port($j<port>.Int));
+                    if $probe.defined { try $probe.close; $up = 1; last }
+                }
+            }
+            sleep 0.2;
+        }
+    }
+    ok $up, '测试 daemon 已启动';
+
+    if $up {
+        my %info := from-json(runtime-file.slurp(:enc('utf8')));
+        # 先发一次 eval 让 daemon 有 metrics 计数（并拉起 shared worker）
+        my $e = run $raku, $shim, '-e', 'say "status-eval"', :out, :err;
+        my $eout = $e.out.slurp(:close); $e.err.slurp(:close);
+        is $e.exitcode, 0, 'eval 经 daemon 成功';
+        ok $eout.contains('status-eval'), 'eval 输出正确';
+
+        my %r = run-shim('status', '--json');
+        is %r<exitcode>, 0, 'running: --json exit 0';
+        my $j := from-json(%r<out>);
+        check-envelope($j, 'running');
+        is $j<kind>, 'status', 'running: kind=status';
+        ok $j<ok>, 'running: ok=true';
+        ok $j<running>, 'running: running=true';
+        ok $j<runtime_present>, 'running: runtime_present=true';
+        is $j<reason>, '', 'running: reason 为空';
+        is $j<pid>, %info<pid>, 'running: pid = runtime.json pid';
+        is $j<port>, %info<port>, 'running: port = runtime.json port';
+        ok $j<uptime_s> >= 0, 'running: uptime_s >= 0';
+        ok $j<metrics_count> >= 1, 'running: metrics_count >= 1';
+        ok $j<served> >= 1, 'running: served >= 1';
+        ok $j<worker> ~~ Hash, 'running: worker 段存在';
+        ok $j<preload> ~~ Hash, 'running: preload 段存在';
+        ok $j<bundles> ~~ List || $j<bundles> ~~ Array, 'running: bundles 数组存在';
+        ok $j<warm> ~~ Hash, 'running: warm 段存在';
+        ok $j<metrics> ~~ Hash, 'running: 本地 metrics 摘要存在';
+        ok $j<metrics><eval_count> >= 1, 'running: 本地 metrics.eval_count >= 1';
+
+        my %rt = run-shim('status');
+        is %rt<exitcode>, 0, 'running: 文本 exit 0';
+        ok %rt<out>.contains('precache status: running'), 'running: 文本含 running';
+        ok %rt<out>.contains('pid ' ~ %info<pid>), 'running: 文本含 pid';
+        ok %rt<out>.contains('served'), 'running: 文本含 served';
+    }
+
+    try $d.kill if $started.defined;
+    sleep 1.0;
+}
+
+done-testing;

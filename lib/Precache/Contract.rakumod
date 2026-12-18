@@ -5,7 +5,7 @@ unit module Precache::Contract;
 
 use JSON::Fast;
 
-our sub precache-version(--> Str:D) is export {
+our sub precache-version(--> Str:D) {
     for $?FILE.IO.parent.parent.parent.add('META6.json'),
         $?FILE.IO.parent.parent.add('META6.json') -> $p {
         next unless $p.f;

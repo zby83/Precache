@@ -5,6 +5,7 @@ unit module Precache::Shim;
 #
 # 请求形态（M1 后扩展）：
 #   precache --version             Tier 0 本地短路，读 META6.json 打印版本（不进 daemon）
+#   precache status [--json]       查询 daemon status op（daemon 不在也返回结构化 JSON，exit 1）
 #   precache -e '<code>'            eval 请求（worker EVAL 求值）
 #   precache <script> [args...]     script 请求（worker 当脚本文件执行，捕获 exit）
 # 其余（-I / -M 等编译器开关）仍透明降级。
@@ -14,6 +15,7 @@ unit module Precache::Shim;
 use Precache::Proto;
 use Precache::Paths;
 use Precache::Metrics;
+use Precache::Contract;
 use JSON::Fast;
 
 #| Precache 版本（单一事实源 META6.json）：开发态从模块位置推仓库根，
@@ -248,8 +250,118 @@ sub try-serve-profile-exec(Str:D $manifest, @argv, Str:D $cwd, Bool :$client-tty
     }
 }
 
+#| 查询 daemon status op；daemon 不在/协议异常时返回 %(running=>False, reason=>...)。
+#| 不发 hello（daemon status op 直接应答 status 帧）；不写 metrics/degrade。
+sub fetch-daemon-status(--> Hash) {
+    my $rt = runtime-file;
+    return %( running => False, reason => 'no_runtime', runtime_present => False )
+        unless $rt.e;
+    my $info = try from-json($rt.slurp);
+    return %( running => False, reason => 'runtime_invalid', runtime_present => True )
+        unless $info.defined && $info ~~ Associative && ($info<port> // Nil).defined;
+    my $sock = try IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    return %( running => False, reason => 'connect_failed', runtime_present => True,
+              pid => ($info<pid> // Nil), port => ($info<port> // Nil) )
+        unless $sock.defined;
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $f = $rd.next-frame;
+    return %( running => False, reason => 'protocol_error', runtime_present => True,
+              pid => ($info<pid> // Nil), port => ($info<port> // Nil) )
+        unless $f.defined && ($f<op> // '') eq 'status';
+    my %st = %$f;
+    %st<running> = True;
+    %st<runtime_present> = True;
+    %st<port> //= $info<port>;
+    %st<pid> //= $info<pid>;
+    %st;
+}
+
+#| precache status [--json]：daemon 运行时返回 status op + 本地 metrics 摘要；
+#| daemon 不在返回 running=false + reason（exit 1），不降级直跑、不写 metrics。
+sub run-status(@args --> Int:D) {
+    my @rest = @args.elems > 1 ?? @args[1 .. *].map(*.Str).List !! ();
+    my Bool $as-json = ?@rest.grep(* eq '--json');
+    if @rest.grep({ $_ eq '--help' || $_ eq '-h' }) {
+        say 'precache status [--json]   查询 daemon 状态（--json schema=precache-status-1）';
+        return 0;
+    }
+    my @bad = @rest.grep({ $_ ne '--json' }).List;
+    if @bad.elems {
+        if $as-json {
+            say to-json(contract-json(%(
+                schema => 'precache-status-1', kind => 'error', ok => False,
+                error => "未知参数：{@bad[0]}",
+            )), :sorted-keys);
+        }
+        else {
+            $*ERR.say("precache status 未知参数：{@bad[0]}");
+        }
+        return 2;
+    }
+    my %st = fetch-daemon-status();
+    my Bool $running = ?(%st<running> // False);
+    my %sum = Precache::Metrics::summarize();
+    my %out = %(
+        schema          => 'precache-status-1',
+        kind            => 'status',
+        ok              => $running,
+        home            => precache-root.Str,
+        running         => $running,
+        runtime_present => ?(%st<runtime_present> // False),
+        reason          => ($running ?? '' !! (%st<reason> // 'unreachable')),
+        metrics         => %(
+            count      => (%sum<count> // 0).Int,
+            eval_count => (%sum<eval_count> // 0).Int,
+            degraded   => (%sum<degraded> // 0).Int,
+            avg_ms     => (%sum<avg_ms> // 0),
+            p95_ms     => (%sum<p95_ms> // 0),
+        ),
+    );
+    if $running {
+        for <pid port proto uptime_s raku_version worker pending served degraded
+             metrics_count avg_ms p95_ms preload bundles manifest_workers
+             profile_workers warm> -> $k {
+            %out{$k} = %st{$k} if (%st{$k}:exists);
+        }
+    }
+    if $as-json {
+        say to-json(contract-json(%out), :sorted-keys);
+    }
+    elsif $running {
+        say "precache status: running（pid {%out<pid> // '?'}，uptime {%out<uptime_s> // 0}s）";
+        say "  home: {%out<home>}";
+        if %out<worker> ~~ Hash {
+            say "  worker: pid {%out<worker><pid> // '?'} tier {%out<worker><tier> // '?'}";
+        }
+        else {
+            say '  worker: 尚未创建';
+        }
+        say "  served {%out<served> // 0} / degraded {%out<degraded> // 0} / pending {%out<pending> ?? 'yes' !! 'no'}"
+          ~ " / metrics {%out<metrics_count> // 0}";
+        say "  latency: avg {%out<avg_ms> // 0}ms / p95 {%out<p95_ms> // 0}ms";
+        my %pre = %(%out<preload> // %());
+        say "  preload: count {%pre<count> // 0} source {%pre<source> // 'none'}";
+        say "  bundles: " ~ @(%out<bundles> // ()).elems
+          ~ " / manifest_workers {%out<manifest_workers> // 0} / profile_workers {%out<profile_workers> // 0}";
+        my %warm = %(%out<warm> // %());
+        say "  warm: enabled {%warm<enabled> ?? 'yes' !! 'no'} running {%warm<running> ?? 'yes' !! 'no'}";
+    }
+    else {
+        say "precache status: daemon 未运行（{%out<reason>}）";
+        say "  home: {%out<home>}";
+        say "  metrics: count {%out<metrics><count>} / eval {%out<metrics><eval_count>} / degraded {%out<metrics><degraded>}";
+    }
+    $running ?? 0 !! 1;
+}
+
 #| shim 主入口：返回进程退出码（或内部 degrade 直接 exit）。
 our sub shim-main(@args --> Int:D) is export {
+    # ---- status [--json]：显式状态子命令（不降级直跑；exit 1 = daemon 未运行）----
+    if @args.elems >= 1 && @args[0].Str eq 'status' {
+        return run-status(@args);
+    }
     # ---- exec --manifest <path> [--direct <entry-script>] -- <argv...> ----
     # 通用语义入口：daemon 按 manifest profiles.match.argv 命中选择常驻 profile worker；
     # 未命中/校验失败/worker 失败/adapter fallback → 只直跑原命令一次（G5）。
