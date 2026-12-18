@@ -1,6 +1,6 @@
 {
   "name": "Precache",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
@@ -22,6 +22,7 @@
     "Test"
   ],
   "provides": {
+    "Precache::Contract": "lib/Precache/Contract.rakumod",
     "Precache::Doctor": "lib/Precache/Doctor.rakumod",
     "Precache::Isolation": "lib/Precache/Isolation.rakumod",
     "Precache::Manifest": "lib/Precache/Manifest.rakumod",

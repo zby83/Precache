@@ -6,6 +6,7 @@
 use lib $?FILE.IO.parent.parent.add('lib');
 use JSON::Fast;
 use Precache::Warm;
+use Precache::Contract;
 
 sub usage(--> Nil) {
     print qq:to/HELP/;
@@ -30,7 +31,7 @@ sub usage(--> Nil) {
     HELP
 }
 
-my Bool $as-json = False;
+my Bool $as-json = ?@*ARGS.grep({ $_ eq '--json' });
 my Bool $once = False;
 my Bool $watch = False;
 my Bool $dry-run = False;
@@ -58,7 +59,7 @@ for @*ARGS -> $a {
         when /^ '--timeout=' (\d+) $/ { $timeout = max(1, +$0) }
         default {
             if $as-json {
-                say to-json(%( schema => 'precache-warm-1', ok => False, error => "未知参数：$a" ), :sorted-keys);
+                say to-json(contract-json(%( schema => 'precache-warm-1', ok => False, error => "未知参数：$a" )), :sorted-keys);
             }
             else {
                 note "未知参数：$a";
@@ -69,7 +70,7 @@ for @*ARGS -> $a {
 }
 
 my sub fail(Str:D $msg, Int:D $code = 2 --> Nil) {
-    if $as-json { say to-json(%( schema => 'precache-warm-1', ok => False, error => $msg ), :sorted-keys) }
+    if $as-json { say to-json(contract-json(%( schema => 'precache-warm-1', ok => False, error => $msg )), :sorted-keys) }
     else { note $msg }
     exit $code;
 }
@@ -79,7 +80,7 @@ if $status {
     my $err = $!;
     fail("status 失败：{$err.message}") if $err.defined;
     if $as-json {
-        say to-json($st, :sorted-keys);
+        say to-json(contract-json(%$st), :sorted-keys);
     }
     else {
         if !$st<exists> {
@@ -107,7 +108,7 @@ if $once {
     my $err = $!;
     fail("warm 失败：{$err.message}") if $err.defined;
     if $as-json {
-        say to-json($res, :sorted-keys);
+        say to-json(contract-json(%$res), :sorted-keys);
     }
     else {
         say "warm ({$res<root>}): changed=" ~ @($res<changed>).join(',')
@@ -129,7 +130,7 @@ elsif $watch {
             my %out = %ev.Hash;
             %out<schema> = 'precache-warm-1';
             %out<kind> = 'watch-event';
-            say to-json(%out, :sorted-keys);
+            say to-json(contract-json(%out), :sorted-keys);
         }
         else {
             say "warm watch tick {%ev<tick>}: affected=" ~ @(%ev<affected> // ()).join(',')
@@ -145,7 +146,7 @@ elsif $watch {
     my $err = $!;
     fail("watch 失败：{$err.message}") if $err.defined;
     if $as-json && $max-ticks > 0 {
-        say to-json($res, :sorted-keys);
+        say to-json(contract-json(%$res), :sorted-keys);
     }
     $code = 0;
 }

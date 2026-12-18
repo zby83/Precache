@@ -1,0 +1,171 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Paths;
+use Precache::Metrics;
+
+# Contract adaptation: legacy Precache CLI JSON (precache-xray/warm/suggest/doctor)
+# carries schema_version / tool / ok; metrics.jsonl events carry schema/schema_version.
+
+my $tmp = $*TMPDIR.add("precache-contract-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $home = $tmp.add('home'); $home.mkdir;
+my $old-home = %*ENV<PRECACHE_HOME>;
+%*ENV<PRECACHE_HOME> = $home.absolute.Str;
+END {
+    if $old-home.defined { %*ENV<PRECACHE_HOME> = $old-home } else { %*ENV<PRECACHE_HOME>:delete }
+    if $tmp.d {
+        sub rm(IO::Path $d) {
+            for $d.dir -> $e { if $e.d { rm($e) } else { try $e.unlink } }
+            try $d.rmdir;
+        }
+        rm($tmp);
+    }
+}
+
+my $meta = from-json($*PROGRAM.IO.parent.parent.add('META6.json').slurp(:enc('utf8')));
+my Str $meta-version = $meta<version>.Str;
+my $raku = $*EXECUTABLE.absolute.Str;
+my $root = $*PROGRAM.IO.parent.parent;
+sub run-cli(Str:D $rel, *@args --> Hash) {
+    my $p = run $raku, $root.add($rel).absolute.Str, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+sub check-envelope($j, Str:D $schema, Str:D $label) {
+    is $j<schema>, $schema, "{$label}: schema={$schema}";
+    is $j<schema_version>, 1, "{$label}: schema_version=1";
+    is $j<tool><name>, 'Precache', "{$label}: tool.name=Precache";
+    is $j<tool><version>, $meta-version, "{$label}: tool.version=META6 version";
+    ok ($j<ok> === True || $j<ok> === False), "{$label}: ok 为 Bool";
+}
+
+# ---------- fixture project ----------
+my $proj = $tmp.add('proj'); $proj.mkdir;
+($proj.add('lib')).mkdir;
+$proj.add('lib/Tool.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Tool;
+our sub helper() { 42 }
+RAKU
+$proj.add('main.raku').spurt(q:to/RAKU/, :enc('utf8'));
+use Tool;
+say Tool::helper();
+RAKU
+
+# ---------- 1) metrics.jsonl event schema ----------
+{
+    Precache::Metrics::append(%( op => 'eval', mode => 'shared', exit_code => 0, total_ms => 12, degraded => False ));
+    Precache::Metrics::append(%( op => 'degrade', reason => 'no_runtime', degraded => True ));
+    my @rows = Precache::Metrics::read;
+    is @rows.elems, 2, 'metrics 写入 2 行';
+    is @rows[0]<schema>, 'precache/metrics-event', 'metrics 行 schema=precache/metrics-event';
+    is @rows[0]<schema_version>, 1, 'metrics 行 schema_version=1';
+    is @rows[1]<schema>, 'precache/metrics-event', 'degrade 行 schema';
+    ok @rows[0]<ts>.defined, 'metrics 行保留 ts';
+}
+
+# ---------- 2) precache-doctor --json（check / why / gc / error） ----------
+{
+    my %r = run-cli('bin/precache-doctor.raku', '--json');
+    is %r<exitcode>, 0, 'doctor --json exit 0';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-doctor-1', 'doctor check');
+    is $j<kind>, 'check', 'doctor check kind=check';
+    ok $j<ok>, 'doctor check ok=true';
+    is $j<home>, $home.absolute.Str, 'doctor home=PRECACHE_HOME';
+    ok $j<daemon> ~~ Hash, 'doctor 含 daemon 段';
+    nok $j<daemon><running>, '隔离 home 下 daemon.running=false';
+    is $j<metrics><count>, 2, 'doctor metrics.count=2';
+    is $j<metrics><degraded>, 1, 'doctor metrics.degraded=1';
+    is $j<metrics><degraded_rate>, 100, 'doctor metrics.degraded_rate=100（与文本 check 同公式）';
+    ok $j<snapshots> ~~ Hash && $j<snapshots><count> == 0, 'doctor snapshots.count=0';
+    ok $j<warm> ~~ Hash, 'doctor 含 warm 段';
+}
+{
+    my %r = run-cli('bin/precache-doctor.raku', '--why', '--json');
+    is %r<exitcode>, 0, 'doctor --why --json exit 0';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-doctor-1', 'doctor why');
+    is $j<kind>, 'why', 'doctor why kind=why';
+    ok $j<ok>, 'doctor why ok=true';
+    is $j<recent>, 2, 'doctor why recent=2';
+    is $j<degraded>, 1, 'doctor why degraded=1';
+    is $j<by_reason><no_runtime>, 1, 'doctor why by_reason.no_runtime=1';
+    is $j<timeouts>, 0, 'doctor why timeouts=0';
+}
+{
+    my %r = run-cli('bin/precache-doctor.raku', '--gc', '--json');
+    is %r<exitcode>, 0, 'doctor --gc --json exit 0';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-doctor-1', 'doctor gc');
+    is $j<kind>, 'gc', 'doctor gc kind=gc';
+    ok $j<removed_count> == 0, 'doctor gc removed_count=0';
+}
+{
+    my %r = run-cli('bin/precache-doctor.raku', '--bogus', '--json');
+    is %r<exitcode>, 2, 'doctor 未知参数 --json exit 2';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-doctor-1', 'doctor error');
+    is $j<kind>, 'error', 'doctor error kind=error';
+    nok $j<ok>, 'doctor error ok=false';
+}
+
+# ---------- 3) precache-warm --json ----------
+{
+    my Str $state = $tmp.add('state.json').Str;
+    my %r = run-cli('bin/precache-warm', "--root={$proj.Str}", '--once', '--dry-run',
+        "--state-file=$state", '--json');
+    is %r<exitcode>, 0, 'warm --once --dry-run --json exit 0';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-warm-1', 'warm run');
+    is $j<kind>, 'run', 'warm kind=run';
+    ok $j<ok>, 'warm ok=true';
+    ok $j<dry_run>, 'warm dry_run=true';
+    my %rs = run-cli('bin/precache-warm', '--status', "--state-file=$state", '--json');
+    is %rs<exitcode>, 0, 'warm --status --json exit 0';
+    my $js = from-json(%rs<out>);
+    check-envelope($js, 'precache-warm-1', 'warm status');
+    is $js<kind>, 'status', 'warm status kind=status';
+    my %bad = run-cli('bin/precache-warm', '--bogus', '--json');
+    is %bad<exitcode>, 2, 'warm 未知参数 --json exit 2';
+    my $jb = from-json(%bad<out>);
+    check-envelope($jb, 'precache-warm-1', 'warm error');
+    nok $jb<ok>, 'warm error ok=false';
+}
+
+# ---------- 4) precache-xray --json ----------
+{
+    my $log = $tmp.add('module.log');
+    $log.spurt(q:to/LOG/, :enc('utf8'));
+1 RMD: try-load source at .\lib\Tool.rakumod
+1 RMD: Loading precompiled
+2 RMD: Precompiling .\lib\Slow.rakumod into C:\x\Slow.bc (   )
+LOG
+    my %r = run-cli('bin/precache-xray', "--module-log={$log.Str}", '--json');
+    is %r<exitcode>, 0, 'xray --json exit 0';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-xray-1', 'xray');
+    ok $j<ok>, 'xray ok=true';
+    ok $j<module_log> ~~ Hash, 'xray 保留 module_log 段';
+    my %bad = run-cli('bin/precache-xray', '--json', '--bogus');
+    is %bad<exitcode>, 2, 'xray 未知参数 --json exit 2';
+    my $jb = from-json(%bad<out>);
+    check-envelope($jb, 'precache-xray-1', 'xray error');
+    nok $jb<ok>, 'xray error ok=false';
+}
+
+# ---------- 5) precache-suggest --json ----------
+{
+    my %r = run-cli('bin/precache-suggest', "--root={$proj.Str}", '--entry=main.raku', '--json');
+    is %r<exitcode>, 0, 'suggest --json exit 0';
+    my $j = from-json(%r<out>);
+    check-envelope($j, 'precache-suggest-1', 'suggest');
+    ok $j<ok>, 'suggest ok=true';
+    ok $j<entries> ~~ Positional && @($j<entries>).elems == 1, 'suggest entries=1';
+    my %bad = run-cli('bin/precache-suggest', '--json', '--bogus');
+    is %bad<exitcode>, 2, 'suggest 未知参数 --json exit 2';
+    my $jb = from-json(%bad<out>);
+    check-envelope($jb, 'precache-suggest-1', 'suggest error');
+    nok $jb<ok>, 'suggest error ok=false';
+}
+
+done-testing;

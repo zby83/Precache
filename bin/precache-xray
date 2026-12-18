@@ -6,6 +6,7 @@
 use lib $?FILE.IO.parent.parent.add('lib');
 use JSON::Fast;
 use Precache::XRay;
+use Precache::Contract;
 
 sub usage(--> Nil) {
     print qq:to/HELP/;
@@ -24,7 +25,7 @@ sub usage(--> Nil) {
     HELP
 }
 
-my Bool $as-json = False;
+my Bool $as-json = ?@*ARGS.grep({ $_ eq '--json' });
 my Str $module-log = '';
 my Str $startup-json = '';
 my Str $compile-profile = '';
@@ -39,7 +40,13 @@ for @*ARGS -> $a {
         when /^ '--compile-profile=' (.+) $/ { $compile-profile = ~$0 }
         when /^ '--prof=' (.+) $/ { $prof = ~$0 }
         default {
-            note "未知参数：$a";
+            if $as-json {
+                say to-json(contract-json(%( schema => 'precache-xray-1', ok => False,
+                    error => "未知参数：$a" )), :sorted-keys);
+            }
+            else {
+                note "未知参数：$a";
+            }
             exit 2;
         }
     }
@@ -53,7 +60,7 @@ my $report = try {
 my $err = $!;
 if $err.defined {
     if $as-json {
-        say to-json(%( schema => 'precache-xray-1', ok => False, error => $err.message.Str ), :sorted-keys);
+        say to-json(contract-json(%( schema => 'precache-xray-1', ok => False, error => $err.message.Str )), :sorted-keys);
     }
     else {
         note "xray 失败：{$err.message}";
@@ -62,7 +69,7 @@ if $err.defined {
 }
 
 if $as-json {
-    say to-json($report, :sorted-keys);
+    say to-json(contract-json(%$report), :sorted-keys);
 }
 else {
     .say for Precache::XRay::format-report($report);

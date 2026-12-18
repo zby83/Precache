@@ -17,6 +17,8 @@ use JSON::Fast;
 #| 追加一行指标（自动补 ts）；写失败静默吞掉。
 our sub append(%row --> Nil) is export {
     my %r = %row;
+    %r<schema> = 'precache/metrics-event' unless %r<schema>.defined;
+    %r<schema_version> = 1 unless %r<schema_version>.defined;
     %r<ts> = DateTime.now.Str unless %r<ts>.defined;
     try {
         metrics-file.parent.mkdir unless metrics-file.parent.e;

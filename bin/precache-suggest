@@ -6,6 +6,7 @@
 use lib $?FILE.IO.parent.parent.add('lib');
 use JSON::Fast;
 use Precache::Suggest;
+use Precache::Contract;
 
 sub usage(--> Nil) {
     print qq:to/HELP/;
@@ -30,7 +31,7 @@ sub usage(--> Nil) {
     HELP
 }
 
-my Bool $as-json = False;
+my Bool $as-json = ?@*ARGS.grep({ $_ eq '--json' });
 my Str $root = '.';
 my Str $mode = 'eval';
 my Str $reku = '';
@@ -50,8 +51,8 @@ for @*ARGS -> $a {
         when /^ '--out=' (.+) $/ { $out = ~$0 }
         default {
             if $as-json {
-                say to-json(%( schema => 'precache-suggest-1', ok => False,
-                    error => "未知参数：$a" ), :sorted-keys);
+                say to-json(contract-json(%( schema => 'precache-suggest-1', ok => False,
+                    error => "未知参数：$a" )), :sorted-keys);
             }
             else {
                 note "未知参数：$a";
@@ -70,11 +71,11 @@ if $err.defined {
         schema => 'precache-suggest-1', ok => False, kind => 'profile-suggest',
         error => $err.message.Str,
     );
-    if $as-json { say to-json(%fail, :sorted-keys) } else { note "suggest 失败：{$err.message}" }
+    if $as-json { say to-json(contract-json(%fail), :sorted-keys) } else { note "suggest 失败：{$err.message}" }
     exit 2;
 }
 
-my $json = to-json($res, :sorted-keys);
+my $json = to-json(contract-json(%$res), :sorted-keys);
 $out.IO.spurt($json ~ "\n", :enc('utf8')) if $out.chars;
 
 if $as-json {

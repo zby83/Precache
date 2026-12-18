@@ -285,6 +285,108 @@ our sub why(--> List) is export {
     @out.List;
 }
 
+#| --json check：结构化体检（Datum doctor observation 消费）。
+our sub check-json(--> Hash:D) is export {
+    my $info = runtime-info();
+    my %info = $info.defined ?? %($info) !! %();
+    my $alive = daemon-alive();
+    my $st-raw = $alive.defined ?? daemon-status() !! Nil;
+    my %st = $st-raw.defined ?? %($st-raw) !! %();
+    my %sum = Precache::Metrics::summarize();
+    my @snaps = Precache::Snapshot::list-snapshots();
+    my Str $ver = Precache::Snapshot::raku-version();
+    my @snap-items = @snaps.map(-> $s {
+        my $dir = snapshots-dir.add(($s<id> // '').Str);
+        my Bool $complete = $dir.add('manifest.json').e && $dir.add('precomp').d;
+        %(
+            id           => ($s<id> // '').Str,
+            raku_version => ($s<raku_version> // '').Str,
+            validated    => ?($s<validated> // False),
+            file_count   => ($s<file_count> // 0).Int,
+            size_bytes   => ($s<size_bytes> // 0).Int,
+            complete     => $complete,
+            drift        => (($s<raku_version> // '') ne $ver),
+        );
+    }).List;
+    my %warm = try { Precache::Warm::warm-status() } // %();
+    my Str $warm-root = (%*ENV<PRECACHE_WARM_ROOT> // '').Str;
+    my Int $eval-n = (%sum<eval_count> // 0).Int;
+    my Int $deg-n = (%sum<degraded> // 0).Int;
+    %(
+        schema  => 'precache-doctor-1',
+        kind    => 'check',
+        ok      => True,
+        home    => precache-root.Str,
+        daemon  => %(
+            running         => ?$alive.defined,
+            runtime_present => ?%info.elems,
+            pid             => ($alive.defined ?? ($info<pid> // Nil) !! Nil),
+            port            => ($alive.defined ?? ($info<port> // Nil) !! Nil),
+            pending         => ?(%st<pending> // False),
+            status          => %st,
+        ),
+        metrics => %(
+            count          => (%sum<count> // 0).Int,
+            eval_count     => $eval-n,
+            degraded       => $deg-n,
+            degraded_rate  => ($eval-n > 0 ?? (100e0 * $deg-n / $eval-n).round(0.01) !! 0e0),
+            avg_ms         => (%sum<avg_ms> // 0),
+            p95_ms         => (%sum<p95_ms> // 0),
+            last_reason    => (%sum<last_reason> // ''),
+        ),
+        snapshots => %(
+            count        => @snaps.elems,
+            raku_version => $ver,
+            drift_count  => @snap-items.grep(*<drift>).elems,
+            items        => @snap-items,
+        ),
+        preload => %( present => ?preload-file().e ),
+        warm    => %(
+            enabled => ?($warm-root.chars || (%warm<exists> // False)),
+            root    => ($warm-root.chars ?? $warm-root !! (%warm<root> // '')),
+            state   => %warm,
+        ),
+    );
+}
+
+#| --json why：结构化降级归因。
+our sub why-json(--> Hash:D) is export {
+    my @rows = Precache::Metrics::read;
+    my @recent = @rows.tail(20).List;
+    my @degr = @recent.grep({ ($_<degraded> // False) ?? True !! False }).List;
+    my %by-reason;
+    for @degr -> $r {
+        my Str $k = ($r<reason> // 'unknown').Str;
+        %by-reason{$k} = (%by-reason{$k} // 0) + 1;
+    }
+    my @timeouts = @degr.grep({ ($_<exit_code> // 0).Int == 124 }).List;
+    my Str $ver = Precache::Snapshot::raku-version();
+    my @drift = Precache::Snapshot::list-snapshots().grep({
+        ($_<raku_version> // '') ne $ver
+    }).List;
+    my Str $msg;
+    if !+@degr {
+        $msg = !+@rows ?? '最近没有 precache 运行记录，没法归因'
+            !! "最近 {+@rows} 条请求无降级 —— 加速正常";
+    }
+    else {
+        $msg = "最近降级 {+@degr} 次";
+    }
+    %(
+        schema         => 'precache-doctor-1',
+        kind           => 'why',
+        ok             => True,
+        total          => @rows.elems,
+        recent         => @recent.elems,
+        degraded       => @degr.elems,
+        by_reason      => %by-reason,
+        timeouts       => @timeouts.elems,
+        snapshot_drift => @drift.elems,
+        raku_version   => $ver,
+        message        => $msg,
+    );
+}
+
 #| --gc：复用 Snapshot 的 gc；返回被删 id 列表。
 our sub gc(:$keep = 3, :$max-mb = 100 --> List) is export {
     Precache::Snapshot::gc-snapshots(keep => $keep.Int, max-mb => $max-mb.Int);

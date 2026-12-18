@@ -1,5 +1,14 @@
 # Changes
 
+## 0.18.0 - 2026-12-18
+
+- **统一 JSON 契约适配（RakuBench × Datum v1）**
+  - 新增 `Precache::Contract`：`contract-json` 统一为 legacy CLI JSON 附加 `schema_version: 1`、`tool: {name: "Precache", version}`、`ok`；`precache-version` 读取 `META6.json`
+  - `precache-xray` / `precache-warm` / `precache-suggest` 的全部 `--json` 输出（成功、失败、未知参数）接入契约封装；保留原 `precache-*-1` schema 名与字段；`--json` 预扫描避免参数顺序影响错误输出
+  - `Precache::Metrics::append`：每条 metrics.jsonl 事件附加 `schema: "precache/metrics-event"`、`schema_version: 1`（保留 `ts` 与全部既有字段）
+  - `precache-doctor --json`：新增 `Precache::Doctor::check-json()` / `why-json()` 与 CLI `--json`（check / `--why` / `--gc` / 错误路径），schema `precache-doctor-1`；`check` 含 daemon / metrics / snapshots / preload / warm 结构化段
+  - 测试：新增 `t/19-contract.rakutest`（102 断言），覆盖 metrics 事件、doctor 各模式、warm/xray/suggest 成功与错误路径的契约字段；全套 19 个测试文件通过
+
 ## 0.17.0 - 2026-12-18
 
 - **P4 续：消费 Reku eager/lazy 闭包与 argv 分支边界**
