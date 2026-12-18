@@ -8,7 +8,7 @@
 > **2026-12-18 实验更新**：V1/V2/V3 判定实验已完成，见 [`PRECOMP-EXPERIMENTS-2026-12-18.md`](PRECOMP-EXPERIMENTS-2026-12-18.md)。
 > 结论要点：`.precomp` 不可直接跨路径重定位（含绝对路径；需上游相对化或统一路径）；同路径产物字节级确定；用户态 POSIX fork+EVAL 连续 6–11 轮间歇挂死（naive zygote 不可直接产品化）。
 >
-> **实施状态（2026-12-18，Precache 0.17.0；Prof 0.4.0；Reku 1.19.0）**
+> **实施状态（2026-12-18，Precache 0.18.0；Prof 0.6.0；Reku 1.20.0）**（2026-12-18 契约适配：Precache CLI `--json` + metrics 事件统一 `schema_version`/`tool`/`ok`，新增 `precache-doctor --json`；见各项目 Changes）
 >
 > - ✅ **P2 最小版已落地**：`Precache::XRay` + `bin/precache-xray`（v0.11.0；`--module-log/--startup-json/--compile-profile/--prof/--json`，schema `precache-xray-1`，`t/14-xray.rakutest` 35 断言）。已与 Prof 联动：`precache-xray --startup-json=<prof startup --json>` / `--compile-profile` 经 Prof CLI 转换，消费 `prof-json-1`。
 > - ✅ **P3 基础 + 增强已落地**：`Precache::Warm` + `bin/precache-warm`（依赖扫描/反向闭包/拓扑计划/串行预热/状态，失败不推进 hash，`t/15-warm.rakutest` 49 断言，v0.12.0）；daemon 集成（`PRECACHE_WARM_ROOT` + `PRECACHE_WARM_INTERVAL_S` 后台触发、不阻塞主循环、`status.warm`、`doctor warm:`，`t/16-daemon-warm.rakutest` 24 断言，v0.13.0）；worker 蓝绿联动（预热 `done>0` 触发 `start-rotation()`、`refresh_count`/`last_refresh_at`）、文件指纹轮询（`file-stamp`/`stamp-diff`，无变化不 spawn）、`watch-warm`（去抖/`--max-ticks`/`--debounce`）、Reku 依赖图优先（`reku deps --json`，`deps_source`，回退内部 use/require，`t/17-worker-warm.rakutest` 28 断言，v0.14.0）。
