@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.16.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.17.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -32,7 +32,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | P3 集成（v0.13.0） | ✅ daemon 集成：`PRECACHE_WARM_ROOT` 非空时主循环按 `PRECACHE_WARM_INTERVAL_S`（默认 5s）后台触发 `precache-warm --once`（单任务不重叠、不阻塞主循环）；`status` op 增加 `warm` 段（enabled/root/interval_s/running/state_file/status/last）；`doctor check` 增加 `warm:` 行（root/gen/files/last_plan done/failed；未启用明确提示） |
 | P3 增强（v0.14.0） | ✅ worker 联动：预热 done>0（且存在 preload/worker）时触发 `start-rotation()` 蓝绿轮换，下次请求使用加载新 precomp 的 worker；status.warm 增加 `refresh_count`/`last_refresh_at`；✅ 文件轮询：`Precache::Warm::file-stamp`（mtime+size）与 `stamp-diff`，daemon 无变化跳过 spawn（generation 不增长），`watch-warm` 去抖 + 变化才运行（CLI `--debounce`/`--max-ticks`）；✅ 依赖图：`scan-project` 优先调 `reku deps --json`（`PRECACHE_REKU` / 兄弟目录 Reku / 回退内部 use/require），返回 `deps_source` |
 | CLI 版本参数（v0.15.0） | ✅ Tier 0 本地短路：`precache --version` / `-V` / `-v` / `version` 直接读 `META6.json` 打印 `precache <版本>`，不进 daemon、不受 `PRECACHE_DISABLE` 影响；安装态回退 distribution 元数据 |
-| P4 自动 profile 建议（v0.16.0） | ✅ `Precache::Suggest` + `bin/precache-suggest`：消费 Reku `reach --profile-suggest`（schema `reku-profile-suggest-1`），支持多入口（`--entry` 可重复，省略自动取 META6 `bin`）、shared/union 闭包合并、重模块聚合诊断、`raku-pm.precache` META6 草稿（`write_ready` 仅 confidence=certain）、`profiles_draft` 与 eval/version/script-run 模板；`--json` schema `precache-suggest-1`、`--limit`；Reku 缺失/失败透明返回 `ok=false`（不硬依赖）；`t/18-suggest.rakutest` 80 断言 |
+| P4 自动 profile 建议（v0.16.0 → v0.17.0） | ✅ `Precache::Suggest` + `bin/precache-suggest`：消费 Reku `reach --profile-suggest`（`reku-profile-suggest-1`；v0.17.0 起消费 eager/lazy 闭包与 `lazy_requires`/`routine`），支持多入口（`--entry` 可重复，省略自动取 META6 `bin`）、shared/union 闭包合并、重模块聚合诊断（含 `eager`/`eager_in`）、`raku-pm.precache` META6 草稿（`write_ready` 仅 confidence=certain）、`profiles_draft` 与 eval/version/script-run/subcommand 模板；输出 `lazy_reachable_modules`/`lazy_requires`（聚合带 entry）与 lazy warning，preload 仅覆盖 eager 闭包；`--json` schema `precache-suggest-1`、`--limit`；Reku 缺失/失败透明 `ok=false`（不硬依赖）；`t/18-suggest.rakutest` 94 断言 |
 
 ## 快速开始（M1）
 

@@ -129,9 +129,10 @@ RAKU
     is %r<profiles_draft><draft>, True, 'profiles_draft.draft=true';
     is %r<profiles_draft><protocol>, 1, 'profiles_draft.protocol=1';
     ok @(%r<profiles_draft><requires>).List.grep(*.contains('adapter.module')).elems, 'requires 含 adapter.module';
-    is @(%r<profiles_draft><templates>).elems, 3, 'profile 模板 3 个';
+    is @(%r<profiles_draft><templates>).elems, 4, 'profile 模板 4 个';
     is %r<profiles_draft><templates>[0]<name>, 'eval', '模板 0=eval';
     is %r<profiles_draft><templates>[2]<name>, 'script-run', '模板 2=script-run';
+    is %r<profiles_draft><templates>[3]<name>, 'subcommand', '模板 3=subcommand（argv 分支）';
     ok @(%r<warnings>).grep({ .contains('多入口闭包不完全一致') }).elems >= 1, 'warning 提示多入口差异';
     ok @(%r<warnings>).grep({ .contains('meta6_draft') }).elems >= 1, 'warning 提示草稿边界';
     ok !@(%r<warnings>).grep({ .contains('confidence != certain') }).elems, 'certain 时不出现 static-incomplete 警告';
@@ -166,6 +167,39 @@ RAKU
         '未在 META6 范围时 warning 提示 entry 缺失';
     nok %r<meta6_draft><raku-pm><precache><entry>.defined, 'meta6_draft 未写非法 entry';
     ok @(%r<unresolved>).elems >= 1, 'unresolved 透传动态 require';
+}
+
+# ---------- 3b) lazy require / argv 分支边界（eager preload vs lazy 模块） ----------
+{
+    my $lz = $tmp.add('lazyproj');
+    $lz.mkdir;
+    write-src($lz, 'lib/Tool.rakumod', q:to/RAKU/);
+unit module Tool;
+our sub helper() { 42 }
+RAKU
+    write-src($lz, 'app.raku', q:to/RAKU/);
+sub run {
+    require Tool;
+    Tool::helper();
+}
+say run();
+RAKU
+    my %r = suggest-profile(:root($lz.Str), :entries(('app.raku',)));
+    ok %r<ok>, 'lazy 入口 suggest ok';
+    is %r<confidence>, 'certain', 'lazy 入口 confidence=certain（静态 require 可解析）';
+    is @(%r<preload_shared>).elems, 0, 'lazy-only 入口 preload_shared 为空（eager 闭包）';
+    is-deeply @(%r<lazy_reachable_modules>).List, ('Tool',).List, 'lazy_reachable_modules=Tool';
+    is @(%r<lazy_requires>).elems, 1, 'lazy_requires=1';
+    is %r<lazy_requires>[0]<module>, 'Tool', 'lazy_requires module=Tool';
+    is %r<lazy_requires>[0]<routine>, 'run', 'lazy_requires routine=run';
+    is %r<lazy_requires>[0]<entry>, 'app.raku', 'lazy_requires 带 entry=app.raku';
+    is %r<module_summary><lazy_requires>, 1, 'summary.lazy_requires=1';
+    is %r<module_summary><lazy_modules>, 1, 'summary.lazy_modules=1';
+    ok @(%r<warnings>).grep({ .contains('lazy require') }).elems >= 1,
+        'warning 提示 lazy require / argv 分支';
+    my %e = %(%r<entries>[0]);
+    is @(%e<eager_reachable_modules>).elems, 0, 'entry.eager_reachable_modules 为空';
+    is-deeply @(%e<lazy_reachable_modules>).List, ('Tool',).List, 'entry.lazy_reachable_modules=Tool';
 }
 
 # ---------- 4) 错误透明：不存在目录 / 无入口 / Reku 失败 ----------

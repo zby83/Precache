@@ -127,23 +127,22 @@ Precompiled .\lib\Foo.rakumod into ...\9F0D....bc
 
 ---
 
-## 5. 实验 6（P4 初测）：Reku `reach --profile-suggest` 对真实包的 argv 形态闭包
+## 5. 实验 6（P4）：Reku `reach --profile-suggest` 对真实包的 argv/分支形态闭包
 
-> 工具：Reku 1.17.0（`reach --profile-suggest`，schema `reku-profile-suggest-1`）+ Precache 0.16.0 `precache-suggest`（`t/18-suggest.rakutest` 80 断言通过）。
+> 工具：Reku 1.19.0（`reach --profile-suggest`，eager/lazy 闭包；`reku lazy` codemod）+ Precache 0.17.0 `precache-suggest`（`t/18-suggest.rakutest` 94 断言通过；Reku `t/29-lazy-codemod.rakutest` 76 断言通过）。
 
-### 5.1 实测结果
+### 5.1 实测结果（Reku 1.19.0 复测：eager/lazy 拆分）
 
-| 包 / 入口 | provides 模块数 | 静态可达 | confidence | unresolved | Top 重模块（bytes） | `precache-suggest` |
-|---|---:|---:|---|---|---|---|
-| Rakuish `bin/rakuish` | 106 | 99 | `static-incomplete` | `lib/Rakuish/Doc.rakumod:1436` 动态 `require ::($name)` | `Rakuish::REPL::Shell`（114672） | `ok=true`，`preload_shared=preload_union=99`，`meta6_draft.write_ready=false` |
-| raku-pm `bin/raku-pm.raku` | 44 | 43 | `static-incomplete` | `lib/RakuPM/HTTP.rakumod:92` 动态 `require ::($name)` | `RakuPM::Client::Query`（77615） | 同上（仅草稿，不自动写 META6） |
+| 包 / 入口 | provides | 完整可达 | eager preload | lazy 模块 | lazy_requires | confidence | unresolved | `precache-suggest` |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| Rakuish `bin/rakuish` | 106 | 99 | **1** | 98 | 170 | `static-incomplete` | `lib/Rakuish/Doc.rakumod:1436` 动态 `require ::($name)` | `ok=true`，`preload_shared=preload_union=1`，带 lazy warning；`write_ready=false` |
+| raku-pm `bin/raku-pm.raku` | 44 | 43 | **15** | 28 | 14 | `static-incomplete` | `lib/RakuPM/HTTP.rakumod:92` 动态 `require ::($name)` | 同上（仅草稿，不自动写 META6） |
+
+初测（Reku 1.17.0，整文件闭包）：Rakuish preload=99/106、raku-pm preload=43/44，无法区分启动 eager 加载与运行期 lazy require。
 
 ### 5.2 结论
 
-1. Reku `reach` 能稳定给出模块级静态可达闭包与重模块排序；`precache-suggest` 可跨入口合并 shared/union 并生成合法草稿。
-2. **当前精度瓶颈**：`reach` 是“整文件 `use/require` 闭包”，不区分入口内部的 argv 分支。Rakuish 的 `-e` 热路径实际只需要少量预加载，但整文件入口闭包把 99/106 个模块都算作可达，无法直接满足“热路径只 preload 少数模块”。
-3. **confidence 纪律生效**：仅 1 处动态 `require` 就使整个入口变为 `static-incomplete`；此时 `meta6_draft.write_ready=false`，只产出建议，不自动写入 META6，符合 P4 边界。
-4. 后续达到 P4 完整目标的路径：
-   - 按 argv 形态/子命令分支细化静态分析，或在 `reach` 中标记 `-e/--version/help/子命令` 的入口分支；
-   - 自动延迟加载 codemod（`use` → 函数内 `require`，保守 review + Precache 差分验证 stdout/stderr/exit 与直跑一致）；
-   - 作者补齐 `adapter/handler` 后再输出可写入 META6 的完整 `profiles` 与 `precomp plan`。
+1. **argv/分支细化落地**：Reach 现在沿 AST 祖先链区分 eager（顶层 `use` / 顶层或 BEGIN/CHECK/INIT 相位 `require`）与 lazy（routine/block 内 `require`），并记录 `lazy_requires.routine`。`profile-suggest`/`precache-suggest` 的 `preload` 只使用 eager 闭包；实测 Rakuish preload 99→**1**、raku-pm 43→**15**，说明大部分模块实际是运行期 lazy 分支加载。
+2. **延迟加载 codemod 落地**：`reku lazy` 对“顶层 use + 模块无导出/无编译期副作用 + 仅 routine body 限定调用”的安全形态自动移除 use 并在 routine 开头插入 `require`（子进程 Parse 验证）；导出/类型引用/顶层引用/BEGIN 等只给 review 原因。写后 stdout/stderr/exit 与直跑一致（t/29 覆盖）。
+3. **confidence 纪律仍生效**：两包各有 1 处动态 `require`，整体仍为 `static-incomplete`，因此 `meta6_draft.write_ready=false`，不会自动写 META6；lazy/eager 拆分只作建议与 argv 分支依据。
+4. 剩余：`raku-pm precomp plan` 消费建议、一键写 META6（需作者补 adapter/handler）、Precache 侧自动化差分基准（耗时/加载模块数对比）与复杂导出的手工迁移模板。

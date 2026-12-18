@@ -1,5 +1,18 @@
 # Changes
 
+## 0.17.0 - 2026-12-18
+
+- **P4 续：消费 Reku eager/lazy 闭包与 argv 分支边界**
+  - `Precache::Suggest` 兼容 Reku 1.19.0 `reach --profile-suggest`：
+    - entry 增加 `eager_reachable_modules` / `lazy_reachable_modules` / `lazy_requires`；`preload` 仍取 eager preload（顶层 `use`/相位 require 闭包）
+    - 汇总 `lazy_reachable_modules`（各入口并集）与 `lazy_requires`（去重，附 `entry`/`module`/`file`/`line`/`routine`/`eager_file`）
+    - `module_summary` 增加 `lazy_requires`/`lazy_modules`；`heavy_modules` 增加 `eager`/`eager_in`
+    - 有 lazy require 时输出 warning（可按 argv/子命令拆分 profile）；`profiles_draft.templates` 增加 `subcommand` 模板（4 个模板）
+    - CLI 文本输出显示 `lazy modules:` / `lazy requires: module@file:line(routine)`
+  - 兼容旧 Reku 输出（缺失 eager/lazy 字段时回退 `preload`/空列表）。
+  - 实测（Reku 1.19.0）：Rakuish `bin/rakuish` preload 99 → eager **1**（lazy 98、lazy_requires 170）；raku-pm `bin/raku-pm.raku` preload 43 → eager **15**（lazy 28、lazy_requires 14）；confidence 仍为 `static-incomplete`（动态 require 存在，不作自动写 META6 依据）。
+  - 测试：`t/18-suggest.rakutest` 80 → 94 断言（新增 lazy-only 入口 preload 为空、lazy_reachable_modules/lazy_requires(routine)/summary/warning、subcommand 模板）。
+
 ## 0.16.0 - 2026-12-18
 
 - **P4：`Precache::Suggest` + `precache-suggest` 自动 profile/preload 建议**

@@ -97,6 +97,14 @@ elsif $res<ok> {
     }
     say "  shared preload: " ~ (@($res<preload_shared>).join(', ') || '(none)');
     say "  union  preload: " ~ (@($res<preload_union>).join(', ') || '(none)');
+    if @($res<lazy_reachable_modules> // ()).elems {
+        say "  lazy modules: " ~ @($res<lazy_reachable_modules>).join(', ');
+        my Str $lr = @($res<lazy_requires> // ()).map(-> %x {
+            (%x<module> // '').Str ~ '@' ~ (%x<file> // '').Str ~ ':' ~ (%x<line> // 0).Str
+                ~ (((%x<routine> // '').Str).chars ?? '(' ~ (%x<routine> // '').Str ~ ')' !! '')
+        }).join(', ');
+        say "  lazy requires: {$lr}" if $lr.chars;
+    }
     say "  heavy modules ({$res<heavy_module_count>} total, top " ~ @($res<heavy_modules>).elems ~ "):";
     for @($res<heavy_modules>) -> %h {
         say "    {%h<bytes>} bytes / {%h<lines>} lines / reachable={%h<reachable> ?? 'yes' !! 'no'}"

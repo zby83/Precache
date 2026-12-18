@@ -134,6 +134,9 @@ our sub suggest-profile(
             ok                   => True,
             confidence           => ($j<confidence> // '').Str,
             preload              => @($j<preload> // ()).map(*.Str).List,
+            eager_reachable_modules => @($j<eager_reachable_modules> // @($j<preload> // ())).map(*.Str).List,
+            lazy_reachable_modules  => @($j<lazy_reachable_modules> // ()).map(*.Str).List,
+            lazy_requires        => @($j<lazy_requires> // ()).map({ %($_).Hash }).List,
             reachable_modules    => @($j<reachable_modules> // ()).map(*.Str).List,
             unreachable_modules  => @($j<unreachable_modules> // ()).map(*.Str).List,
             compile_time_effects => @($j<compile_time_effects> // ()).map({ %($_).Hash }).List,
@@ -187,6 +190,24 @@ our sub suggest-profile(
         }
     }
 
+    # ---- lazy require / eager 闭包合并（argv/子命令分支边界） ----
+    my %lazy-seen;
+    my @lazy-requires;
+    my %lazy-union;
+    for @ok-entries -> %e {
+        my Str $en = %e<entry>;
+        for @(%e<lazy_reachable_modules> // ()) -> $m { %lazy-union{$m.Str} = True }
+        for @(%e<lazy_requires> // ()) -> %lr {
+            my Str $k = $en ~ '|' ~ (%lr<file> // '').Str ~ '|' ~ (%lr<module> // '').Str
+                ~ '|' ~ (%lr<line> // 0).Int ~ '|' ~ (%lr<routine> // '').Str;
+            next if %lazy-seen{$k}++;
+            my %x = %lr.Hash;
+            %x<entry> = $en;
+            @lazy-requires.push(%x);
+        }
+    }
+    my @lazy-modules = %lazy-union.keys.sort.List;
+
     # ---- 重模块聚合：按模块累加 bytes/lines，记录各入口可达性 ----
     my %heavy;
     for @ok-entries -> %e {
@@ -198,7 +219,7 @@ our sub suggest-profile(
                 %heavy{$mod} = %(
                     module => $mod, file => (%h<file> // '').Str,
                     bytes => 0, lines => 0,
-                    reachable_in => [], unreachable_in => [],
+                    reachable_in => [], unreachable_in => [], eager_in => [],
                 );
             }
             my %hm := %heavy{$mod};
@@ -211,6 +232,7 @@ our sub suggest-profile(
             else {
                 %hm<unreachable_in>.push: $en;
             }
+            %hm<eager_in>.push: $en if (%h<eager> // False);
         }
     }
     my @all-heavy = %heavy.values.map(-> $h {
@@ -221,8 +243,10 @@ our sub suggest-profile(
             bytes             => %hh<bytes>.Int,
             lines             => %hh<lines>.Int,
             reachable         => @(%hh<reachable_in>).elems > 0,
+            eager             => @(%hh<eager_in>).elems > 0,
             reachable_in      => @(%hh<reachable_in>).unique.sort.List,
             unreachable_in    => @(%hh<unreachable_in>).unique.sort.List,
+            eager_in          => @(%hh<eager_in>).unique.sort.List,
         );
     }).sort({ $^b<bytes> <=> $^a<bytes> || $^a<module> cmp $^b<module> }).List;
     my @top-heavy = ($limit > 0 && @all-heavy.elems > $limit)
@@ -267,6 +291,8 @@ our sub suggest-profile(
     }
     @warnings.push: 'compile_time_effects 非空：延迟加载/预加载顺序需人工确认编译期副作用'
       if @effects.elems;
+    @warnings.push: '存在运行期 lazy require（可按 argv/子命令分支延迟加载）：preload 仅覆盖 eager 闭包；lazy 边界见 lazy_requires/lazy_reachable_modules'
+      if @lazy-requires.elems || @lazy-modules.elems;
     @warnings = @warnings.unique.List;
 
     my %summary = %(
@@ -277,6 +303,8 @@ our sub suggest-profile(
         preload_union      => @union.elems,
         compile_time_effects => @effects.elems,
         unresolved         => @unresolved.elems,
+        lazy_requires      => @lazy-requires.elems,
+        lazy_modules       => @lazy-modules.elems,
         total_modules      => @ok-entries.map({ (($_<module_summary><total> // 0)).Int }).max,
         shared_bytes       => @all-heavy.grep({ $_.<module> (elem) @shared }).map(*<bytes>).sum,
     );
@@ -293,6 +321,8 @@ our sub suggest-profile(
         preload_union    => @union.List,
         compile_time_effects => @effects.List,
         unresolved       => @unresolved.List,
+        lazy_reachable_modules => @lazy-modules.List,
+        lazy_requires    => @lazy-requires.List,
         heavy_modules    => @top-heavy.List,
         heavy_module_count => @all-heavy.elems,
         module_summary   => %summary,
@@ -310,8 +340,10 @@ our sub suggest-profile(
                    note => '--version 短路径模板（可选）' ),
                 %( name => 'script-run', match => %( argv => [%( bind => 'script' )], exact => False ),
                    note => '脚本入口形态模板（exact=false，首个参数为 script path）' ),
+                %( name => 'subcommand', match => %( argv => [%( bind => 'subcommand' )], exact => False ),
+                   note => '子命令/argv 分支模板（exact=false；可配合 lazy require 按分支加载）' ),
             ],
-            note      => 'profiles_draft 仅为草稿；adapter.module 必须在 provides 中，且需作者实现 handler 后写入 META6',
+            note      => 'profiles_draft 仅为草稿；adapter.module 必须在 provides 中，且需作者实现 handler 后写入 META6；lazy require 可按 argv/子命令拆分 profile',
         ),
         meta6_draft      => %meta6-draft,
         warnings         => @warnings,
