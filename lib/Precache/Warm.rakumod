@@ -29,7 +29,7 @@ our sub default-state-file(--> IO::Path:D) is export {
     precache-root.add('warm-state.json');
 }
 
-sub find-reku-argv(--> List:D) {
+our sub find-reku-argv(--> List:D) is export {
     my Str $env = (%*ENV<PRECACHE_REKU> // '').Str;
     if $env.chars {
         return ($env.ends-with('.raku') ?? ($*EXECUTABLE.Str, $env) !! ($env,)).List;

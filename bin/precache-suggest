@@ -1,0 +1,116 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-suggest —— P4：基于 Reku reach 的 Precache profile/preload 建议
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use JSON::Fast;
+use Precache::Suggest;
+
+sub usage(--> Nil) {
+    print qq:to/HELP/;
+    precache-suggest — 生成 Precache profile/preload 建议与重模块诊断
+
+    用法：
+      precache-suggest [--root=DIR] [--entry=FILE]... [--mode=eval]
+                       [--limit=N] [--reku=PATH] [--json] [--out=FILE]
+
+    说明：
+      --root=DIR      项目根（含 lib/ 与 META6.json；默认当前目录）
+      --entry=FILE    入口脚本/模块（可重复；省略则取 META6.json 的 bin 列表）
+      --mode=MODE     传给 Reku 的模式（默认 eval）
+      --limit=N       重模块诊断输出条数（默认 10；0 = 全部）
+      --reku=PATH     显式指定 Reku 命令或 bin/reku.raku（默认 PRECACHE_REKU/兄弟目录）
+      --json          机器可读 JSON（schema=precache-suggest-1）
+      --out=FILE      同时把 JSON 写入文件
+      -h, --help      帮助
+
+    边界：
+      Reku 不可用时返回 ok=false（不硬依赖）；静态分析只给建议，不自动改 META6。
+    HELP
+}
+
+my Bool $as-json = False;
+my Str $root = '.';
+my Str $mode = 'eval';
+my Str $reku = '';
+my Str $out = '';
+my Int $limit = 10;
+my @entries;
+
+for @*ARGS -> $a {
+    given $a {
+        when '--json' { $as-json = True }
+        when '--help' | '-h' { usage(); exit 0 }
+        when /^ '--root=' (.+) $/ { $root = ~$0 }
+        when /^ '--entry=' (.+) $/ { @entries.push(~$0) }
+        when /^ '--mode=' (.+) $/ { $mode = ~$0 }
+        when /^ '--limit=' (\d+) $/ { $limit = +$0 }
+        when /^ '--reku=' (.+) $/ { $reku = ~$0 }
+        when /^ '--out=' (.+) $/ { $out = ~$0 }
+        default {
+            if $as-json {
+                say to-json(%( schema => 'precache-suggest-1', ok => False,
+                    error => "未知参数：$a" ), :sorted-keys);
+            }
+            else {
+                note "未知参数：$a";
+            }
+            exit 2;
+        }
+    }
+}
+
+my $res = try {
+    suggest-profile(:$root, :entries(@entries), :$mode, :$limit, :$reku);
+};
+my $err = $!;
+if $err.defined {
+    my %fail = %(
+        schema => 'precache-suggest-1', ok => False, kind => 'profile-suggest',
+        error => $err.message.Str,
+    );
+    if $as-json { say to-json(%fail, :sorted-keys) } else { note "suggest 失败：{$err.message}" }
+    exit 2;
+}
+
+my $json = to-json($res, :sorted-keys);
+$out.IO.spurt($json ~ "\n", :enc('utf8')) if $out.chars;
+
+if $as-json {
+    say $json;
+}
+elsif $res<ok> {
+    say "==> precache-suggest（{$res<root>}，mode={$res<mode>}）";
+    say "  confidence {$res<confidence>}；entries {$res<module_summary><ok_entries>}/{$res<module_summary><entries>} ok"
+      ~ "；preload shared {$res<module_summary><preload_shared>} / union {$res<module_summary><preload_union>}"
+      ~ "；total modules {$res<module_summary><total_modules>}";
+    for @($res<entries>) -> %e {
+        if %e<ok> {
+            say "  entry {%e<entry>}: confidence {%e<confidence>} preload " ~ @(%e<preload>).elems
+              ~ " reachable " ~ @(%e<reachable_modules>).elems
+              ~ " unreachable " ~ @(%e<unreachable_modules>).elems;
+        }
+        else {
+            say "  entry {%e<entry>}: FAILED {%e<error>}";
+        }
+    }
+    say "  shared preload: " ~ (@($res<preload_shared>).join(', ') || '(none)');
+    say "  union  preload: " ~ (@($res<preload_union>).join(', ') || '(none)');
+    say "  heavy modules ({$res<heavy_module_count>} total, top " ~ @($res<heavy_modules>).elems ~ "):";
+    for @($res<heavy_modules>) -> %h {
+        say "    {%h<bytes>} bytes / {%h<lines>} lines / reachable={%h<reachable> ?? 'yes' !! 'no'}"
+          ~ " / in: " ~ (@(%h<reachable_in>).join(',') || '-')
+          ~ "  {%h<module>}  {%h<file>}";
+    }
+    say "  meta6_draft (raku-pm.precache):";
+    say to-json($res<meta6_draft>, :sorted-keys).lines.map({ "    " ~ $_ }).join("\n");
+    for @($res<warnings>) -> $w { say "  warning: {$w}" }
+}
+else {
+    my $msg = ($res<error> // '未知错误').Str;
+    say "precache-suggest 失败：{$msg}";
+    for @($res<warnings> // ()) -> $w { say "  warning: {$w}" }
+}
+
+exit($res<ok> ?? 0 !! 1);

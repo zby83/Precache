@@ -124,3 +124,26 @@ Precompiled .\lib\Foo.rakumod into ...\9F0D....bc
    - P3 事件驱动调度（基于现有 precomp 机制与 daemon）；
    - Prof 的 `top/alloc/gc/osr` 已落地（见 Prof 0.1.0），下一步 `diff/check`、`record`、`startup`。
 4. 建议把本报告的结论同步进 `docs/PRECOMP-BREAKTHROUGH-ROADMAP.md` 的 P1/P5 状态（本报告作为附件，不改原路线图正文亦可）。
+
+---
+
+## 5. 实验 6（P4 初测）：Reku `reach --profile-suggest` 对真实包的 argv 形态闭包
+
+> 工具：Reku 1.17.0（`reach --profile-suggest`，schema `reku-profile-suggest-1`）+ Precache 0.16.0 `precache-suggest`（`t/18-suggest.rakutest` 80 断言通过）。
+
+### 5.1 实测结果
+
+| 包 / 入口 | provides 模块数 | 静态可达 | confidence | unresolved | Top 重模块（bytes） | `precache-suggest` |
+|---|---:|---:|---|---|---|---|
+| Rakuish `bin/rakuish` | 106 | 99 | `static-incomplete` | `lib/Rakuish/Doc.rakumod:1436` 动态 `require ::($name)` | `Rakuish::REPL::Shell`（114672） | `ok=true`，`preload_shared=preload_union=99`，`meta6_draft.write_ready=false` |
+| raku-pm `bin/raku-pm.raku` | 44 | 43 | `static-incomplete` | `lib/RakuPM/HTTP.rakumod:92` 动态 `require ::($name)` | `RakuPM::Client::Query`（77615） | 同上（仅草稿，不自动写 META6） |
+
+### 5.2 结论
+
+1. Reku `reach` 能稳定给出模块级静态可达闭包与重模块排序；`precache-suggest` 可跨入口合并 shared/union 并生成合法草稿。
+2. **当前精度瓶颈**：`reach` 是“整文件 `use/require` 闭包”，不区分入口内部的 argv 分支。Rakuish 的 `-e` 热路径实际只需要少量预加载，但整文件入口闭包把 99/106 个模块都算作可达，无法直接满足“热路径只 preload 少数模块”。
+3. **confidence 纪律生效**：仅 1 处动态 `require` 就使整个入口变为 `static-incomplete`；此时 `meta6_draft.write_ready=false`，只产出建议，不自动写入 META6，符合 P4 边界。
+4. 后续达到 P4 完整目标的路径：
+   - 按 argv 形态/子命令分支细化静态分析，或在 `reach` 中标记 `-e/--version/help/子命令` 的入口分支；
+   - 自动延迟加载 codemod（`use` → 函数内 `require`，保守 review + Precache 差分验证 stdout/stderr/exit 与直跑一致）；
+   - 作者补齐 `adapter/handler` 后再输出可写入 META6 的完整 `profiles` 与 `precomp plan`。

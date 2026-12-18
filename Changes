@@ -1,5 +1,20 @@
 # Changes
 
+## 0.16.0 - 2026-12-18
+
+- **P4：`Precache::Suggest` + `precache-suggest` 自动 profile/preload 建议**
+  - 新增 `Precache::Suggest::suggest-profile(:$root, :@entries, :$mode, :$reku, :$limit)`，消费 Reku `reach --profile-suggest`（`reku-profile-suggest-1`），输出 `schema=precache-suggest-1`：
+    - `entries[]`：逐入口 confidence/preload/reachable/unreachable/effects/unresolved/heavy_modules/module_summary
+    - `preload_shared`（多入口公共交集，供默认 preload）与 `preload_union`
+    - `heavy_modules`：按模块聚合 bytes/lines 与 `reachable_in`/`unreachable_in`（多入口诊断）
+    - `meta6_draft`：`raku-pm.precache`（entry/mode/preload/isolation=auto/warm；`write_ready` 仅全部入口 confidence=certain；不自动写 META6）
+    - `profiles_draft`：adapter/handler 待补说明 + eval/version/script-run 三个 `match.argv` 模板
+    - Reku 缺失/子进程失败/输出非法 → `ok=false` + 可读 error，保留 entries 明细（不硬依赖）
+  - CLI：`precache-suggest [--root=DIR] [--entry=FILE]... [--mode=eval] [--limit=N] [--reku=PATH] [--json] [--out=FILE]`；省略 `--entry` 自动取 `META6.json` 的 `bin` 列表。
+  - `Precache::Warm::find-reku-argv` 导出复用。
+  - 实验 6 初测（Rakuish / raku-pm）记录于 `docs/PRECOMP-EXPERIMENTS-2026-12-18.md` §5。
+  - 测试：新增 `t/18-suggest.rakutest`（80 断言：多入口合并/重模块聚合/META6 草稿/static-incomplete/Reku 失败透明/CLI JSON/文本/--out/--limit/自动发现）。
+
 ## 0.15.0 - 2026-12-18
 
 - **CLI `--version` Tier 0 本地短路**

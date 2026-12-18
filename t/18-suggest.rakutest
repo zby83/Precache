@@ -1,0 +1,225 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Suggest;
+
+# v0.16.0 —— P4：precache-suggest（消费 Reku reach --profile-suggest）。
+# 覆盖：多入口合并（shared/union）、重模块聚合、META6 草稿、static-incomplete、
+#       Reku 失败透明处理、CLI JSON/文本/--out/--limit/自动发现入口。
+
+my $tmp = $*TMPDIR.add("precache-suggest-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $cli  = $root.add('bin').add('precache-suggest').absolute.Str;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+END {
+    try { rm-tree($tmp) };
+}
+
+sub write-src(IO::Path $base, Str:D $rel, Str:D $code --> IO::Path) {
+    my $f = $base.add($rel);
+    my $dir = $f.parent;
+    my $cur = $base;
+    my @parts = $dir.relative($base).Str.subst('\\', '/', :g).split('/');
+    for @parts -> $part {
+        next unless $part.chars && $part ne '.';
+        $cur = $cur.add($part);
+        $cur.mkdir unless $cur.d;
+    }
+    $f.spurt($code, :enc('utf8'));
+    $f;
+}
+
+sub run-cli(*@args --> Hash) {
+    my $p = run $exe, $cli, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+
+# ---------- fixture ----------
+my $proj = $tmp.add('proj');
+$proj.mkdir;
+write-src($proj, 'META6.json', q:to/JSON/);
+{
+  "name": "Demo",
+  "version": "0.1.0",
+  "provides": {
+    "Demo::Foo": "lib/Demo/Foo.rakumod",
+    "Demo::Bar": "lib/Demo/Bar.rakumod",
+    "Demo::Feature": "lib/Demo/Feature.rakumod",
+    "Demo::Big": "lib/Demo/Big.rakumod"
+  },
+  "bin": [ "bin/app1", "bin/app2" ]
+}
+JSON
+write-src($proj, 'lib/Demo/Foo.rakumod', q:to/RAKU/);
+unit module Demo::Foo;
+our sub foo-val() is export { 1 }
+RAKU
+write-src($proj, 'lib/Demo/Bar.rakumod', q:to/RAKU/);
+unit module Demo::Bar;
+use Demo::Foo;
+our sub bar-val() is export { Demo::Foo::foo-val() + 1 }
+RAKU
+my Str $big-src = "unit module Demo::Big;\n"
+    ~ ("# padding line for heavy module diagnostic\n" x 120)
+    ~ 'our sub big-val() is export { 2 }' ~ "\n";
+write-src($proj, 'lib/Demo/Big.rakumod', $big-src);
+write-src($proj, 'lib/Demo/Feature.rakumod', q:to/RAKU/);
+unit module Demo::Feature;
+use Demo::Big;
+our sub feat-val() is export { Demo::Big::big-val() }
+RAKU
+write-src($proj, 'bin/app1', q:to/RAKU/);
+use Demo::Bar;
+say Demo::Bar::bar-val();
+RAKU
+write-src($proj, 'bin/app2', q:to/RAKU/);
+use Demo::Bar;
+use Demo::Feature;
+say Demo::Feature::feat-val();
+RAKU
+
+# ---------- 1) 库层：多入口合并 + 重模块聚合 + META6 草稿 ----------
+{
+    my %r = suggest-profile(:root($proj.Str), :entries(('bin/app1', 'bin/app2')));
+    is %r<schema>, 'precache-suggest-1', 'schema=precache-suggest-1';
+    ok %r<ok>, 'ok=true';
+    is %r<kind>, 'profile-suggest', 'kind=profile-suggest';
+    is %r<confidence>, 'certain', '多入口均 certain → confidence=certain';
+    is %r<mode>, 'eval', '默认 mode=eval';
+    is @(%r<entries>).elems, 2, 'entries=2';
+    is %r<entries>[0]<entry>, 'bin/app1', 'entry[0]=bin/app1';
+    is %r<entries>[1]<entry>, 'bin/app2', 'entry[1]=bin/app2';
+    ok %r<entries>[0]<ok> && %r<entries>[1]<ok>, '两个入口都 ok';
+    is-deeply @(%r<entries>[0]<preload>).List.sort.List,
+        ('Demo::Bar', 'Demo::Foo').List, 'app1 闭包仅 Bar+Foo';
+    is-deeply @(%r<entries>[1]<preload>).List.sort.List,
+        ('Demo::Bar', 'Demo::Big', 'Demo::Feature', 'Demo::Foo').List, 'app2 闭包含 Feature+Big';
+    is-deeply @(%r<preload_shared>).List, ('Demo::Bar', 'Demo::Foo').List, 'shared preload=Bar+Foo';
+    is-deeply @(%r<preload_union>).List,
+        ('Demo::Bar', 'Demo::Big', 'Demo::Feature', 'Demo::Foo').List, 'union preload 含 4 模块';
+    is %r<module_summary><entries>, 2, 'module_summary.entries=2';
+    is %r<module_summary><ok_entries>, 2, 'module_summary.ok_entries=2';
+    is %r<module_summary><failed_entries>, 0, 'module_summary.failed_entries=0';
+    is %r<module_summary><preload_shared>, 2, 'module_summary.preload_shared=2';
+    is %r<module_summary><preload_union>, 4, 'module_summary.preload_union=4';
+    is %r<module_summary><total_modules>, 4, 'module_summary.total_modules=4';
+    ok %r<module_summary><shared_bytes> > 0, 'shared_bytes > 0';
+    is %r<heavy_module_count>, 4, 'heavy_module_count=4';
+    is @(%r<heavy_modules>).elems, 4, 'heavy_modules 默认全量（limit=10）';
+    is %r<heavy_modules>[0]<module>, 'Demo::Big', '重模块首位 Demo::Big';
+    ok %r<heavy_modules>[0]<bytes> > %r<heavy_modules>[1]<bytes>, 'heavy_modules 按 bytes 降序';
+    ok %r<heavy_modules>[0]<reachable>, 'Big 在 app2 可达 → reachable=true';
+    is-deeply @(%r<heavy_modules>[0]<reachable_in>).List, ('bin/app2',).List, 'Big reachable_in=app2';
+    is-deeply @(%r<heavy_modules>[0]<unreachable_in>).List, ('bin/app1',).List, 'Big unreachable_in=app1';
+    is %r<meta6_draft><draft>, True, 'meta6_draft.draft=true';
+    is %r<meta6_draft><write_ready>, True, 'certain → write_ready=true';
+    my %pc = %(%r<meta6_draft><raku-pm><precache>);
+    is %pc<entry>, 'bin/app1', 'meta6_draft entry 取 provides/bin 范围内首个入口';
+    is %pc<mode>, 'eval', 'meta6_draft mode=eval';
+    is %pc<isolation>, 'auto', 'meta6_draft isolation=auto';
+    is %pc<warm>, True, 'meta6_draft warm=true';
+    is-deeply @(%pc<preload>).List, @(%r<preload_shared>).List, 'meta6_draft preload 使用 shared 交集';
+    is %r<profiles_draft><draft>, True, 'profiles_draft.draft=true';
+    is %r<profiles_draft><protocol>, 1, 'profiles_draft.protocol=1';
+    ok @(%r<profiles_draft><requires>).List.grep(*.contains('adapter.module')).elems, 'requires 含 adapter.module';
+    is @(%r<profiles_draft><templates>).elems, 3, 'profile 模板 3 个';
+    is %r<profiles_draft><templates>[0]<name>, 'eval', '模板 0=eval';
+    is %r<profiles_draft><templates>[2]<name>, 'script-run', '模板 2=script-run';
+    ok @(%r<warnings>).grep({ .contains('多入口闭包不完全一致') }).elems >= 1, 'warning 提示多入口差异';
+    ok @(%r<warnings>).grep({ .contains('meta6_draft') }).elems >= 1, 'warning 提示草稿边界';
+    ok !@(%r<warnings>).grep({ .contains('confidence != certain') }).elems, 'certain 时不出现 static-incomplete 警告';
+}
+
+# ---------- 2) 自动发现 META6 bin + 入口去重/缺失 ----------
+{
+    my @bins = meta6-bin-entries(:root($proj.Str));
+    is-deeply @bins.List, ('bin/app1', 'bin/app2').List, 'meta6-bin-entries 读取 bin 列表';
+    my %r = suggest-profile(:root($proj.Str));
+    is @(%r<entries>).elems, 2, '省略 entries 自动使用 META6 bin';
+    is %r<meta6_draft><raku-pm><precache><entry>, 'bin/app1', '自动发现时 meta6 entry 合法';
+    my %dup = suggest-profile(:root($proj.Str), :entries(('bin/app1', 'bin/app1')));
+    is @(%dup<entries>).elems, 1, '重复 entry 去重';
+}
+
+# ---------- 3) static-incomplete：仅草稿、不 ready ----------
+{
+    my $dyn = $tmp.add('dyn');
+    $dyn.mkdir;
+    write-src($dyn, 'dyn.raku', q:to/RAKU/);
+my $name = 'Demo::Foo';
+require ::($name);
+RAKU
+    my %r = suggest-profile(:root($dyn.Str), :entries(('dyn.raku',)));
+    ok %r<ok>, 'dyn ok（Reku 给出 static-incomplete 仍返回建议）';
+    is %r<confidence>, 'static-incomplete', 'dyn confidence=static-incomplete';
+    is %r<meta6_draft><write_ready>, False, 'static-incomplete → write_ready=false';
+    ok @(%r<warnings>).grep({ .contains('confidence != certain') }).elems >= 1,
+        'warning 提示 confidence != certain';
+    ok @(%r<warnings>).grep({ .contains('未写 entry') }).elems >= 1,
+        '未在 META6 范围时 warning 提示 entry 缺失';
+    nok %r<meta6_draft><raku-pm><precache><entry>.defined, 'meta6_draft 未写非法 entry';
+    ok @(%r<unresolved>).elems >= 1, 'unresolved 透传动态 require';
+}
+
+# ---------- 4) 错误透明：不存在目录 / 无入口 / Reku 失败 ----------
+{
+    my %r = suggest-profile(:root($tmp.add('missing').Str), :entries(('x',)));
+    nok %r<ok>, '缺失目录 ok=false';
+    ok %r<error>.contains('不存在'), '缺失目录 error 说明不存在';
+
+    my $empty = $tmp.add('empty');
+    $empty.mkdir;
+    my %r2 = suggest-profile(:root($empty.Str));
+    nok %r2<ok>, '无入口 ok=false';
+    ok %r2<error>.contains('没有入口'), '无入口 error 提示 --entry/META6 bin';
+
+    my $fake = $tmp.add('fake-reku.raku');
+    $fake.spurt("note 'fake boom';\nexit 1;\n", :enc('utf8'));
+    my %r3 = suggest-profile(:root($proj.Str), :entries(('bin/app1',)), :reku($fake.Str));
+    nok %r3<ok>, 'Reku 失败 → ok=false（不硬依赖）';
+    ok %r3<error>.contains('所有入口分析失败'), 'Reku 失败 error 可读';
+    is @(%r3<entries>).elems, 1, '失败时保留 entries 明细';
+    nok %r3<entries>[0]<ok>, '失败 entry ok=false';
+    ok %r3<entries>[0]<error>.contains('fake boom'), '失败 entry error 含子进程 stderr';
+}
+
+# ---------- 5) CLI：--json/--out、文本、--limit、错误参数 ----------
+{
+    my Str $outfile = $tmp.add('out.json').Str;
+    my %r = run-cli("--root={$proj.Str}", '--json', "--out={$outfile}");
+    is %r<exitcode>, 0, 'CLI --json exit 0（自动入口）';
+    my $j = from-json(%r<out>);
+    is $j<schema>, 'precache-suggest-1', 'CLI JSON schema';
+    is @($j<entries>).elems, 2, 'CLI 自动发现 2 入口';
+    ok $outfile.IO.e, '--out 写出文件';
+    is from-json($outfile.IO.slurp(:enc<utf8>))<schema>, 'precache-suggest-1', '--out 文件合法 JSON';
+}
+{
+    my %r = run-cli("--root={$proj.Str}", '--entry=bin/app1', '--entry=bin/app2', '--limit=1');
+    is %r<exitcode>, 0, 'CLI 文本 exit 0';
+    ok %r<out>.contains('precache-suggest'), '文本含标题';
+    ok %r<out>.contains('confidence certain'), '文本含 confidence certain';
+    ok %r<out>.contains('shared preload: Demo::Bar, Demo::Foo'), '文本含 shared preload';
+    ok %r<out>.contains('heavy modules'), '文本含重模块段';
+    ok %r<out>.contains('Demo::Big'), '文本含 Demo::Big';
+    ok %r<out>.contains('meta6_draft'), '文本含 meta6_draft';
+    ok %r<out>.contains('warning:'), '文本含 warning';
+    my %j = run-cli("--root={$proj.Str}", '--entry=bin/app1', '--entry=bin/app2', '--limit=1', '--json');
+    my $j = from-json(%j<out>);
+    is @($j<heavy_modules>).elems, 1, 'CLI --limit=1 只返回 top1 重模块';
+    is $j<heavy_modules>[0]<module>, 'Demo::Big', 'CLI --limit=1 top1=Demo::Big';
+}
+{
+    my %r = run-cli('--json', '--bogus');
+    is %r<exitcode>, 2, 'CLI 未知参数 exit 2';
+    nok from-json(%r<out>)<ok>, 'CLI 未知参数 JSON ok=false';
+}
+
+done-testing;

@@ -8,14 +8,14 @@
 > **2026-12-18 实验更新**：V1/V2/V3 判定实验已完成，见 [`PRECOMP-EXPERIMENTS-2026-12-18.md`](PRECOMP-EXPERIMENTS-2026-12-18.md)。
 > 结论要点：`.precomp` 不可直接跨路径重定位（含绝对路径；需上游相对化或统一路径）；同路径产物字节级确定；用户态 POSIX fork+EVAL 连续 6–11 轮间歇挂死（naive zygote 不可直接产品化）。
 >
-> **实施状态（2026-12-18，Precache 0.14.0；Prof 0.3.0；Reku 1.11.0）**
+> **实施状态（2026-12-18，Precache 0.16.0；Prof 0.3.0；Reku 1.17.0）**
 >
 > - ✅ **P2 最小版已落地**：`Precache::XRay` + `bin/precache-xray`（v0.11.0；`--module-log/--startup-json/--compile-profile/--prof/--json`，schema `precache-xray-1`，`t/14-xray.rakutest` 35 断言）。已与 Prof 联动：`precache-xray --startup-json=<prof startup --json>` / `--compile-profile` 经 Prof CLI 转换，消费 `prof-json-1`。
 > - ✅ **P3 基础 + 增强已落地**：`Precache::Warm` + `bin/precache-warm`（依赖扫描/反向闭包/拓扑计划/串行预热/状态，失败不推进 hash，`t/15-warm.rakutest` 49 断言，v0.12.0）；daemon 集成（`PRECACHE_WARM_ROOT` + `PRECACHE_WARM_INTERVAL_S` 后台触发、不阻塞主循环、`status.warm`、`doctor warm:`，`t/16-daemon-warm.rakutest` 24 断言，v0.13.0）；worker 蓝绿联动（预热 `done>0` 触发 `start-rotation()`、`refresh_count`/`last_refresh_at`）、文件指纹轮询（`file-stamp`/`stamp-diff`，无变化不 spawn）、`watch-warm`（去抖/`--max-ticks`/`--debounce`）、Reku 依赖图优先（`reku deps --json`，`deps_source`，回退内部 use/require，`t/17-worker-warm.rakutest` 28 断言，v0.14.0）。
 > - ◐ **P2 待补齐**：`precache bench --assert` CI 门禁、`precache explain`/`doctor --precomp` 的可执行归因整合、两次运行 diff 视图、JSON 路径脱敏 `--redact`、10 类失效场景 fixture/准确率验收（当前为独立 `precache-xray` CLI）。
 > - ◐ **P3 待补齐**：真 OS 文件监听（ReadDirectoryChangesW / inotify，当前为 mtime/size 轮询）、更多事件源（git HEAD/分支、lockfile/依赖变化、RakuPM install/upgrade、Rakudo/Moar 版本变化）、去抖可配（3–5s）、任务合并/取消/优先级/低 CPU 限制、并行预热、队列/进行中/ETA 可观测性。
 > - ⬜ **P1 未完成且受阻**：V1/V2 已完成（不可跨路径直接重定位；同路径字节确定）；下一步待办：**复核 RakuPM `generate-bundle` 从临时目录 rename 到最终路径后 precomp 是否真正命中**（实验报告 §1.3-3）；中期走 Rakudo precomp 相对化 RFC/补丁，或先做“统一安装路径”的受限远端/本地 CAS；锁文件 `precomp_bundles`、签名/信任链/smoke test、CI 平台矩阵、Top N/LRU/GC 均未开始。
-> - ⬜ **P4 未开始**：实验 6（Reku reach 对真实包 argv 形态闭包精度）、`reku reach --profile-suggest` / `raku-pm precomp plan`、重模块诊断、自动延迟加载 codemod（`use`→函数内 `require`，Precache 差分验证）、profile 模板。
+> - ◐ **P4 部分完成（v0.16.0）**：Reku 1.17.0 已落地 `reku reach --profile-suggest`（`reku-profile-suggest-1`：preload/profiles_draft/heavy_modules/warnings）；Precache 0.16.0 已落地 `Precache::Suggest` + `bin/precache-suggest`（消费 Reku；多入口 shared/union 合并、重模块聚合诊断、`raku-pm.precache` META6 草稿、eval/version/script-run profile 模板、Reku 失败/缺失透明降级，schema `precache-suggest-1`，`t/18-suggest.rakutest` 80 断言）；实验 6 初测（Rakuish 99/106、raku-pm 43/44，均因动态 require 为 `static-incomplete`）见实验报告 §5。**未做**：按 argv 分支细化闭包（当前是整文件闭包）、自动延迟加载 codemod（`use`→函数内 `require` + Precache 差分验证）、`raku-pm precomp plan` 消费建议、一键写 META6。
 > - ⛔ **P5 已判定止损**：V3 完成——单纯 fork+exit 50/50 通过，但 fork 后子进程 EVAL 连续 6–11 轮间歇挂死；naive 用户态 zygote 不产品化。仅保留上游研究项：MoarVM atfork/线程静默支持，或 heap/startup snapshot RFC + 原型（Windows 只能等后者）。
 > - ⬜ **P6 未开始**：原生薄 shim（Rust/Go/C 小客户端：runtime.json → loopback TCP 帧转发/降级 exec，启动+握手 <20ms）、签名/多平台构建分发、Raku shim 保留回退。
 
@@ -40,7 +40,7 @@ Precache  → 校验/消费 manifest → 常驻 daemon/worker（shared/recycled/
 | P1 | 预编译制品分发层（Raku Wheel / 远端 Precomp Cache） | ⬜ 未完成且受阻：V1/V2 已判定（跨路径不可直接重定位、同路径字节确定）；待复核 RakuPM `generate-bundle` 最终路径命中，并走上游相对化 RFC 或受限同路径缓存 | 把本机缓存变成可跨机分发、可复现、可验证的制品供应链 | `.precomp` 可重定位性；产物确定性；签名信任链 |
 | P2 | 预编译 X-Ray（可解释性 + CI 门禁） | ◐ 最小版已落地：`Precache::XRay` + `precache-xray`（v0.11.0，t/14，已消费 Prof `startup --json`/compile profile）；待补 `bench --assert`、explain/doctor 整合、diff、脱敏 | 低投入、高信任，反哺其他方向 | 失效原因数据来源（日志/元数据）是否够用 |
 | P3 | 事件驱动的预测性预编译调度 | ◐ 基础+增强已落地：`Precache::Warm`/`precache-warm`/daemon 轮询/worker 蓝绿联动/文件指纹/`watch-warm`/Reku deps 优先（v0.12.0–0.14.0，t/15–t/17）；待补真 OS 文件监听、更多事件源、并行/合并/取消/优先级、队列与 ETA | 让 152s 全量重建不再被用户撞上 | 文件监听/依赖图/取消语义 |
-| P4 | Reku × Precache 自动 profile 与自动减重 | ⬜ 未开始（实验 6 未做） | 降低单次冷启动固定成本，惠及非 daemon 场景 | Reku reach/依赖图对新入口的覆盖度 |
+| P4 | Reku × Precache 自动 profile 与自动减重 | ◐ 部分完成：Reku `reach --profile-suggest`（1.17.0）+ Precache `precache-suggest`（v0.16.0，多入口合并/重模块诊断/META6 草稿/模板）；实验 6 初测完成但整文件闭包对 argv 形态不够细；延迟加载 codemod 与一键写 META6 未做 | 降低单次冷启动固定成本，惠及非 daemon 场景 | Reku reach/依赖图对新入口的覆盖度 |
 | P5 | Zygote / 进程镜像（POSIX fork 池，远期 MoarVM heap snapshot） | ⛔ 止损：V3 完成，单纯 fork 安全，但 fork 后子进程 EVAL 连续 6–11 轮挂死，naive 用户态 zygote 不产品化；仅保留上游 atfork / heap snapshot 研究 | 让新进程也跳过反序列化，打破 1.5s 地板 | MoarVM 加载后 fork 的安全性；Windows 边界 |
 | P6 | 原生薄 shim（<20ms 客户端） | ⬜ 未开始 | 打通 G1 最后一公里，让 Precache 有资格默认开启 | 跨平台原生客户端维护成本 |
 
@@ -238,6 +238,17 @@ Precache 现在是“本机缓存 + 本机快照”；RakuPM 已经为每个包�
 - 典型 CLI 包应用建议后热/冷路径加载模块数下降 ≥ 30%，Precache 差分验证 100% 一致；
 - 作者从“需要读懂全部协议”降到“确认一份建议”。
 
+### 5.5 已落地（v0.16.0，2026-12-18）
+
+- **Reku 侧（1.17.0）**：`reku reach <入口> [目录] --profile-suggest [--limit=N] [--json]` → `reku-profile-suggest-1`（preload、profiles_draft、heavy_modules、module_summary、warnings；绝对入口归一化）。
+- **Precache 侧（0.16.0）**：`Precache::Suggest` + `precache-suggest` → `precache-suggest-1`：
+  - 多入口 `shared/union` 闭包合并（META6 草稿的 preload 用公共交集）；
+  - 重模块跨入口聚合（bytes/lines/`reachable_in`/`unreachable_in`）；
+  - `meta6_draft` 仅 confidence=certain 时 `write_ready=true`，**不自动改 META6**；
+  - `profiles_draft` + eval/version/script-run 模板，adapter/handler 仍需作者实现；
+  - Reku 缺失/失败/输出非法 → `ok=false`，不硬依赖。
+- **实验 6 初测**：见 [`PRECOMP-EXPERIMENTS-2026-12-18.md`](PRECOMP-EXPERIMENTS-2026-12-18.md) §5；因 Reku 当前做整文件静态闭包，argv 分支精度尚未达到“热路径只加载少数模块”的目标，需要后续延迟加载 codemod 或按 argv 分支的静态分析。
+
 ---
 
 ## 6. 方向五（P5）：Zygote / 进程镜像——突破 1.5s 地板
@@ -305,7 +316,7 @@ Precache 现在是“本机缓存 + 本机快照”；RakuPM 已经为每个包�
 | 3 | `precache explain` 最小版：基于 `RAKUDO_MODULE_DEBUG=1` 日志 + `.precomp` 元数据还原一次重编原因 | 验证 P2 数据可得性 | 1 个项目的解释报告样例 | ✅ 已落地（超出最小版）：`Precache::XRay` + `precache-xray`（v0.11.0，schema `precache-xray-1`，t/14）；CI `bench --assert` 与 doctor/explain 整合待补 |
 | 4 | POSIX fork 原型（单文件脚本简化版）：加载 setting 后 fork 子进程执行并退出 | 验证 P5 可行性 | 安全性/稳定性/延迟/内存记录；决定是否继续 | ✅ 已完成并判定止损：fork+exit 50/50 通过，fork+EVAL 第 6–12 轮挂死；见实验报告 §3 |
 | 5 | 原生 shim 最小原型（仅 hello/eval/profile-exec 转发） | 验证 P6 收益 | 与 Raku shim 的耗时对比 | ⬜ 未开始 |
-| 6 | Reku reach 对 1 个真实包的 argv 形态闭包分析 | 验证 P4 自动 profile 精度 | 闭包/confidence 报告 | ⬜ 未开始（`reku deps` 依赖图/反向边已于 Reku 1.11.0 落地，可供后续复用） |
+| 6 | Reku reach 对 1 个真实包的 argv 形态闭包分析 | 验证 P4 自动 profile 精度 | 闭包/confidence 报告 | ◐ 初测完成：Rakuish `bin/rakuish` 99/106、raku-pm `bin/raku-pm.raku` 43/44，均因 1 处动态 require 为 `static-incomplete`；`reku reach` 目前是整文件闭包，尚未按 argv 分支切分（见实验报告 §5） |
 
 每个实验都给“继续/止损”判据；未验证前不把任何方向写进稳定承诺。
 
