@@ -1,6 +1,6 @@
 {
   "name": "Precache",
-  "version": "0.10.2",
+  "version": "0.15.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
@@ -10,7 +10,9 @@
   "raku": ">=2025.12",
   "bin": [
     "bin/precache",
-    "bin/precache-snapshot"
+    "bin/precache-snapshot",
+    "bin/precache-xray",
+    "bin/precache-warm"
   ],
   "depends": [
     "JSON::Fast"
@@ -29,6 +31,8 @@
     "Precache::Shim": "lib/Precache/Shim.rakumod",
     "Precache::Snapshot": "lib/Precache/Snapshot.rakumod",
     "Precache::Preload": "lib/Precache/Preload.rakumod",
-    "Precache::ProfileWorker": "lib/Precache/ProfileWorker.rakumod"
+    "Precache::ProfileWorker": "lib/Precache/ProfileWorker.rakumod",
+    "Precache::XRay": "lib/Precache/XRay.rakumod",
+    "Precache::Warm": "lib/Precache/Warm.rakumod"
   }
 }

@@ -18,6 +18,7 @@ use Precache::Proc;
 use Precache::Metrics;
 use Precache::Preload;
 use Precache::Manifest;
+use Precache::Warm;
 use JSON::Fast;
 
 my $worker-file = $?FILE.IO.parent.add('precache-worker.raku').absolute;
@@ -107,6 +108,19 @@ my Int $last-request-at = time;  # 空闲自杀计时基准（任何连接都算
 my %bundles;            # bundle_id => summary（给 status/doctor 展示）
 my %manifest-workers;   # key => worker（按 manifest + preload + mode 复用）
 my %profile-workers;    # key => worker（语义 profile：编译期绑定适配 Callable）
+
+# --- P3 预热调度集成（PRECACHE_WARM_ROOT 非空时周期触发 precache-warm --once） ---
+my Str $warm-root = (%*ENV<PRECACHE_WARM_ROOT> // '').Str;
+my Int $warm-interval = (%*ENV<PRECACHE_WARM_INTERVAL_S> // '5').Int;
+$warm-interval = 0 if $warm-interval < 0;
+my Str $warm-state-file = Precache::Warm::default-state-file.Str;
+my Str $warm-script = $?FILE.IO.parent.add('precache-warm').absolute.Str;
+my Bool $warm-running = False;
+my Int $last-warm-at = 0;
+my $warm-last;
+my Int $warm-refresh-count = 0;
+my Str $warm-refresh-last = '';
+my $warm-last-stamp;
 
 sub spawn-worker(:@inc-dirs = @preload-inc, Str :$preloads = $preload-csv,
                  Str :$install-root = '', :@child-inc = () --> Hash) {
@@ -611,6 +625,7 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
 sub handle-status($conn, FrameReader $rd --> Nil) {
     my $up = time - $started-at;
     my %sum = Precache::Metrics::summarize();
+    my %warm-status = try { Precache::Warm::warm-status(:state-file($warm-state-file)) } // %();
     my %info = %(
         op            => 'status',
         proto         => PROTO-VERSION,
@@ -633,6 +648,17 @@ sub handle-status($conn, FrameReader $rd --> Nil) {
         bundles       => [%bundles.values],
         manifest_workers => %manifest-workers.elems,
         profile_workers => %profile-workers.elems,
+        warm          => %(
+            enabled    => ($warm-root.chars && $warm-interval > 0) ?? True !! False,
+            root       => $warm-root,
+            interval_s => $warm-interval,
+            running    => $warm-running,
+            state_file => $warm-state-file,
+            status     => %warm-status,
+            last       => $warm-last // Nil,
+            refresh_count   => $warm-refresh-count,
+            last_refresh_at => $warm-refresh-last,
+        ),
     );
     try $conn.write(encode-frame(%info));
     try $conn.close;
@@ -746,6 +772,57 @@ loop {
     if $auto-snapshot && !$idle-snapshot-done && (time - $last-request-at) >= 60 {
         $idle-snapshot-done = True;
         auto-snapshot-once();
+    }
+    # P3 预热：PRECACHE_WARM_ROOT 非空时周期文件轮询；仅 mtime/size 指纹变化才后台触发
+    # precache-warm --once（去抖由 run-warm 的 hash 计划兜底；同一时刻仅一个任务，不阻塞主循环）
+    if $warm-root.chars && $warm-interval > 0 && !$warm-running
+       && (time - $last-warm-at) >= $warm-interval {
+        $last-warm-at = time;
+        my $cur-stamp = try { Precache::Warm::file-stamp($warm-root) };
+        my Bool $need-run = True;
+        if $cur-stamp.defined && $warm-last-stamp.defined {
+            $need-run = Precache::Warm::stamp-diff($warm-last-stamp, $cur-stamp).elems > 0;
+        }
+        if $need-run {
+            $warm-last-stamp = $cur-stamp if $cur-stamp.defined;
+            $warm-running = True;
+            my Str $wroot = $warm-root;
+            my Str $wstate = $warm-state-file;
+            my Str $wscript = $warm-script;
+            my Str $raku-bin = $raku;
+            start {
+                my %res;
+                try {
+                    my $proc = run $raku-bin, $wscript, "--root=$wroot", '--once',
+                        "--state-file=$wstate", '--json', :out, :err;
+                    my Str $out-str = $proc.out.slurp(:close);
+                    my Str $err-str = $proc.err.slurp(:close);
+                    my $j = try { from-json($out-str) };
+                    %res = ($j.defined && $j ~~ Hash)
+                        ?? $j.Hash
+                        !! %( ok => False,
+                              error => $err-str.subst(/\s+/, ' ', :g).substr(0, 200),
+                              exitcode => $proc.exitcode );
+                    %res<exitcode> = $proc.exitcode unless (%res<exitcode>:exists);
+                }
+                CATCH {
+                    default { %res = %( ok => False, exitcode => -1, error => .message.Str ) }
+                }
+                $warm-last = %res;
+                # worker 联动：预热有产出（done>0）且存在/需要 worker 时，触发蓝绿轮换，
+                # 让下一次请求切到重新加载新 precomp 的 worker；失败时清空 stamp 便于下轮重试。
+                if !(%res<ok> // False) {
+                    $warm-last-stamp = Nil;
+                }
+                elsif ((%res<done> // 0).Int > 0)
+                      && ($shared.defined || $pending.defined || @(%preload<modules> // ()).elems > 0) {
+                    $warm-refresh-count++;
+                    $warm-refresh-last = DateTime.now.Str;
+                    start-rotation();
+                }
+                $warm-running = False;
+            }
+        }
     }
     # 0.8.1：主循环空转从 sleep 1 改为 sleep 0.05 —— 旧值让每个新请求平均多等
     # ~0.5-1s（accept 线程把连接送进 Channel，主线程还在睡），warm 端到端被拖到

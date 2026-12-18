@@ -1,0 +1,129 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::XRay;
+
+# 0.11.0 —— Precache::XRay（P2）：module log 解析、报告聚合、hints、startup-json 输入、CLI。
+
+my $dir = $*TMPDIR.add("precache-xray-{$*PID}");
+$dir.mkdir;
+LEAVE {
+    if $dir.d {
+        sub rm(IO::Path $d) {
+            for $d.dir -> $e { if $e.d { rm($e) } else { try $e.unlink } }
+            try $d.rmdir;
+        }
+        rm($dir);
+    }
+}
+
+my $log = $dir.add('module-debug.log');
+$log.spurt(q:to/LOG/, :enc('utf8'));
+ 1 RMD: try-load source at .\lib\Foo.rakumod
+ 1 RMD:   Loaded from .\lib\.precomp
+ 1 RMD: Loading precompiled
+        .\lib\.precomp\362F\94\949449ADE96E4FC209F23A7743B8EFEEF9280390
+ 1 RMD: try-load source at .\lib\Bar.rakumod
+ 1 RMD: Loading precompiled
+        .\lib\.precomp\362F\9F\9F0D4A210D66BC452B2C44CEF567B44F53F112F5
+ 1 RMD: try-load source at .\lib\Baz.rakumod
+ 1 RMD: Precompiling .\lib\Baz.rakumod into C:\x\Baz.bc (   )
+ 1 RMD: Precompiled .\lib\Baz.rakumod into C:\x\Baz.bc
+LOG
+
+my %parsed = parse-module-log($log.Str);
+is %parsed<counts>{"try-load"}, 3, 'parse-module-log try-load=3';
+is %parsed<counts>{"load-precompiled"}, 2, 'parse-module-log load-precompiled=2';
+is %parsed<counts><precompile>, 1, 'parse-module-log precompile=1';
+is %parsed<events>.elems, 6, 'events=6';
+is %parsed<events>[0]<path>, '.\lib\Foo.rakumod', '首个 try-load 路径';
+
+my %rep = xray-report(:module-log($log.Str));
+is %rep<schema>, 'precache-xray-1', 'xray schema';
+is %rep<kind>, 'precomp-xray', 'xray kind';
+is %rep<module_log><counts>{"load-precompiled"}, 2, 'report module counts load-precompiled=2';
+is %rep<module_log><counts><precompile>, 1, 'report module counts precompile=1';
+is %rep<module_log><top_try_load>.elems, 3, 'top_try_load=3';
+is %rep<module_log><top_precompile>[0]<path>, '.\lib\Baz.rakumod', 'top_precompile 首项';
+ok %rep<hints>.elems >= 1, 'hints 非空（命中+重编）';
+
+my @text = format-report(%rep);
+ok @text[0].contains('Precache X-Ray'), 'format-report 标题';
+ok @text.join("\n").contains('load-precompiled=2'), 'format-report 含计数';
+ok @text.join("\n").contains('hints:'), 'format-report 含 hints';
+
+# 全部命中 → 健康 hint
+my $healthy = $dir.add('healthy.log');
+$healthy.spurt(q:to/LOG/, :enc('utf8'));
+ 1 RMD: try-load source at .\lib\Foo.rakumod
+ 1 RMD: Loading precompiled
+        .\lib\.precomp\362F\94\949449ADE96E4FC209F23A7743B8EFEEF9280390
+LOG
+my %hrep = xray-report(:module-log($healthy.Str));
+ok %hrep<hints>.first({ .contains('健康') }).defined, '全命中提示 precomp 缓存健康';
+
+# startup JSON 输入（模拟 prof startup 输出）
+my $startup = $dir.add('startup.json');
+$startup.spurt(to-json(%(
+    schema => 'prof-json-1',
+    kind   => 'startup',
+    compile => %(
+        total-time-us => 245350,
+        spesh-time-us => 44800,
+        routines => 3295,
+        top => [
+            %( name => '<dependencies+deserialize>', file => 'CORE.c.setting.moarvm', line => -1,
+               exclusive-us => 24010, inclusive-us => 24500 ),
+            %( name => 'work', file => 'work.raku', line => 1,
+               exclusive-us => 1000, inclusive-us => 1200 ),
+        ],
+    ),
+), :sorted-keys), :enc('utf8'));
+
+my %srep = xray-report(:startup-json($startup.Str));
+is %srep<compile><total-time-us>, 245350, 'startup-json compile total';
+is %srep<compile><top>.elems, 2, 'startup-json top=2';
+is %srep<compile><top>[0]<name>, '<dependencies+deserialize>', 'startup top[0] name';
+ok %srep<hints>.elems >= 1, 'startup-json 生成 hints';
+my @stext = format-report(%srep);
+ok @stext.join("\n").contains('compile profile: total=245.35ms'), 'format-report compile 行';
+ok @stext.join("\n").contains('work'), 'format-report top 含 work';
+
+# 错误路径
+dies-ok { xray-report() }, '无输入抛错';
+dies-ok { xray-report(:module-log($dir.add('nope.log').Str)) }, 'module log 不存在抛错';
+dies-ok { xray-report(:startup-json($dir.add('nope.json').Str)) }, 'startup json 不存在抛错';
+
+# CLI
+my $raku := $*EXECUTABLE.absolute.Str;
+my $cli := $*PROGRAM.IO.parent.parent.add('bin/precache-xray').absolute.Str;
+sub run-cli(*@args --> Hash) {
+    my $p = run $raku, $cli, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+{
+    my %r = run-cli("--module-log={$log.Str}", "--startup-json={$startup.Str}", '--json');
+    is %r<exitcode>, 0, 'CLI xray --json exit 0';
+    my $j = from-json(%r<out>);
+    is $j<schema>, 'precache-xray-1', 'CLI schema';
+    is $j<module_log><counts><precompile>, 1, 'CLI module counts precompile=1';
+    is $j<compile><total-time-us>, 245350, 'CLI compile total';
+}
+{
+    my %r = run-cli("--module-log={$log.Str}");
+    is %r<exitcode>, 0, 'CLI xray 文本 exit 0';
+    ok %r<out>.contains('Precache X-Ray'), 'CLI 文本标题';
+}
+{
+    my %r = run-cli();
+    is %r<exitcode>, 2, 'CLI 无输入 exit 2';
+    ok %r<err>.contains('至少需要一个输入'), 'CLI 无输入错误提示';
+}
+{
+    my %r = run-cli('--json');
+    is %r<exitcode>, 2, 'CLI 无输入 --json exit 2';
+    my $j = from-json(%r<out>);
+    nok $j<ok>, 'CLI 无输入 JSON ok=false';
+}
+
+done-testing;

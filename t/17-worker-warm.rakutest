@@ -1,0 +1,181 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Paths;
+use Precache::Proto;
+use Precache::Warm;
+use Precache::Doctor;
+
+# 0.13.x —— P3 集成增强：worker 蓝绿联动 + 文件轮询跳过无变化 + Reku 依赖图优先。
+
+my $tmp = $*TMPDIR.add("precache-warm-p3-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+my $shim = $root.add('bin').add('precache').absolute.Str;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+my $started-daemon;
+my $old-cwd = $*CWD;
+my %saved-env;
+for <PRECACHE_HOME PRECACHE_WARM_ROOT PRECACHE_WARM_INTERVAL_S PRECACHE_IDLE_EXIT_S
+     PRECACHE_PRELOAD PRECACHE_REKU PRECACHE_DISABLE PRECACHE_AUTOSTART> -> $k {
+    %saved-env{$k} = %*ENV{$k};
+}
+END {
+    try { $started-daemon.kill if $started-daemon.defined };
+    try { chdir($old-cwd.Str) };
+    for %saved-env.kv -> $k, $v {
+        if $v.defined { %*ENV{$k} = $v } else { %*ENV{$k}:delete }
+    }
+    try { rm-tree($tmp) };
+}
+
+my $home = $tmp.add('home'); $home.mkdir;
+my $proj = $tmp.add('proj'); $proj.mkdir;
+($proj.add('lib')).mkdir;
+$proj.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 1 }
+RAKU
+$proj.add('lib/Bar.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Bar;
+use Foo;
+our sub bar-val() is export { Foo::foo-val() + 1 }
+RAKU
+
+# ---------- 1) 文件轮询指纹 + watch-warm（不经过 daemon） ----------
+{
+    my %s1 = file-stamp($proj.Str);
+    ok %s1<files>.keys.elems == 2, 'file-stamp 发现 2 个模块';
+    ok (%s1<files><Foo>:exists) && (%s1<files><Bar>:exists), 'stamp 含 Foo/Bar';
+    sleep 1.05;
+    $proj.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 11 }
+RAKU
+    my %s2 = file-stamp($proj.Str);
+    my @d = stamp-diff(%s1, %s2);
+    is-deeply @d.List, ('Foo',).List, 'stamp-diff 只报告 Foo 变化';
+    ok stamp-diff(%s2, %s2).elems == 0, '相同 stamp diff 为空';
+
+    my Str $wstate = $tmp.add('watch-state.json').Str;
+    my @events;
+    my $wres = watch-warm(:root($proj.Str), :state-file($wstate),
+        :interval(0), :debounce(0), :max-ticks(2),
+        :on-event(-> %ev { @events.push(%ev) }));
+    is $wres<kind>, 'watch', 'watch-warm kind';
+    is $wres<ticks>, 2, 'watch-warm 2 ticks';
+    is $wres<runs>, 1, '首 tick 触发一次，第二 tick 无变化不触发';
+    ok @events.elems == 1, 'on-event 收到 1 次事件';
+    ok @events[0]<done> == 2, 'watch 触发预热 done=2';
+    ok $wstate.IO.e, 'watch 写出状态文件';
+}
+
+# ---------- 2) Reku 依赖图优先（scan-project deps_source） ----------
+{
+    my %g = scan-project($proj.Str);
+    ok %g<deps_source> eq 'reku' || %g<deps_source> eq 'internal', 'deps_source 字段存在';
+    is-deeply %g<modules><Bar><deps>.List, ('Foo',).List, 'Reku/回退 都能解析 Bar deps=[Foo]';
+    # 显式禁用 Reku 也应回退内部提取
+    my %gi = scan-project($proj.Str, :!use-reku);
+    is %gi<deps_source>, 'internal', 'use-reku=False → internal';
+    is-deeply %gi<modules><Bar><deps>.List, ('Foo',).List, 'internal 回退 deps 正确';
+}
+
+# ---------- 3) daemon：worker 联动 + 轮询跳过无变化 ----------
+%*ENV<PRECACHE_HOME> = $home.Str;
+%*ENV<PRECACHE_WARM_ROOT> = $proj.Str;
+%*ENV<PRECACHE_WARM_INTERVAL_S> = '1';
+%*ENV<PRECACHE_IDLE_EXIT_S> = '0';
+%*ENV<PRECACHE_PRELOAD> = 'Foo';
+%*ENV<PRECACHE_DISABLE>:delete;
+%*ENV<PRECACHE_AUTOSTART>:delete;
+chdir($proj.Str);
+
+runtime-file.unlink if runtime-file.e;
+my $daemon = Proc::Async.new($exe, $daemon-script);
+$started-daemon = $daemon;
+my $done = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 25 { sleep 0.2 }
+ok runtime-file.e, 'daemon 启动';
+
+my $state-file = $home.add('warm-state.json');
+sub read-state(--> Hash) {
+    return %() unless $state-file.e;
+    my $j = try from-json($state-file.slurp(:enc<utf8>));
+    $j.defined && $j ~~ Hash ?? $j.Hash !! %();
+}
+sub wait-state(&pred, Int $seconds = 30 --> Hash) {
+    my $t = now;
+    loop {
+        my %st = read-state();
+        return %st if %st.elems && pred(%st);
+        return %() if (now - $t) > $seconds;
+        sleep 0.25;
+    }
+}
+sub daemon-status(--> Hash) {
+    my $info = from-json(runtime-file.slurp(:enc<utf8>));
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $f = $rd.next-frame // %();
+    $f ~~ Hash ?? $f.Hash !! %();
+}
+sub wait-status(&pred, Int $seconds = 25 --> Hash) {
+    my $t = now;
+    loop {
+        my %st = daemon-status();
+        return %st if pred(%st);
+        return %() if (now - $t) > $seconds;
+        sleep 0.25;
+    }
+}
+
+my %st1 = wait-state(-> %st { (%st<generation> // 0) >= 1 && (%st<last_plan><done> // 0) == 2 }, 35);
+ok %st1.elems > 0, 'daemon 首次预热完成（2 模块）';
+my %app1 = wait-status(-> %st {
+    (%st<warm><refresh_count> // 0) >= 1 && ((%st<worker> // Empty) ~~ Hash || (%st<pending> // False))
+}, 25);
+ok %app1.elems > 0, '预热后触发 worker 蓝绿联动';
+is %app1<warm><refresh_count>, 1, 'warm.refresh_count=1';
+ok (%app1<warm><last_refresh_at> // '').chars > 0, 'warm.last_refresh_at 已记录';
+ok ((%app1<worker> // Empty) ~~ Hash) || (%app1<pending> // False), 'worker 或 pending worker 已就绪';
+
+# 无文件变化：文件轮询跳过，generation 不应继续增长
+sleep 3.2;
+my %st-same = read-state();
+is %st-same<generation>, %st1<generation>, '无变化时 daemon 轮询跳过（generation 不增长）';
+
+# 修改 Foo（sleep 保证 mtime 变化）→ 轮询触发第 2 轮预热 + 再次 worker 联动
+sleep 1.05;
+$proj.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 2 }
+RAKU
+my %st2 = wait-state(-> %st { (%st<generation> // 0) >= 2 && (%st<last_plan><done> // 0) == 2 }, 35);
+ok %st2.elems > 0, '修改 Foo 后轮询触发增量预热';
+is-deeply @(%st2<last_plan><changed> // ()).List, ('Foo',).List, '增量 changed=[Foo]';
+is-deeply @(%st2<last_plan><affected> // ()).List, ('Foo', 'Bar').List, '增量 affected=[Foo,Bar]';
+my %app2 = wait-status(-> %st { (%st<warm><refresh_count> // 0) >= 2 }, 25);
+ok %app2.elems > 0, '增量预热后再次触发 worker 联动';
+ok (%app2<warm><refresh_count> // 0) >= 2, 'warm.refresh_count >= 2';
+ok %app2<warm><status><exists>, 'status.warm.status.exists';
+
+# doctor 行含 warm（daemon 环境下）
+{
+    my @lines = Precache::Doctor::check();
+    ok @lines.first({ .starts-with('warm:') && .contains('gen=') }).defined, 'doctor warm 行存在';
+}
+
+try $started-daemon.kill;
+sleep 0.3;
+done-testing;

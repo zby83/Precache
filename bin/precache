@@ -1,7 +1,8 @@
 #!/usr/bin/env raku
 # precache —— 前置 shim（设计文档 §6.1，M1 版）。
 #
-# 用法：precache -e '<code>'      （M1；其它一律透明降级到原生 raku）
+# 用法：precache --version        （Tier 0 本地短路，打印 Precache 版本）
+#       precache -e '<code>'      （M1；其它一律透明降级到原生 raku）
 #       precache exec --manifest <path> [--direct <entry>] -- <argv...>
 #       precache run  --manifest <path> -- <entry-script> [args...]
 #

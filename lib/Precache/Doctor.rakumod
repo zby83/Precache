@@ -13,6 +13,7 @@ use Precache::Paths;
 use Precache::Snapshot;
 use Precache::Metrics;
 use Precache::Proto;
+use Precache::Warm;
 use JSON::Fast;
 
 #| runtime.json 摘要（坏文件 → Nil）。
@@ -193,6 +194,23 @@ our sub check(--> List) is export {
     my $total = 0;
     $total += ($_<size_bytes> // 0).Int for @snaps;
     @out.push("disk: 快照合计 {$total div 1024}KB（清理：precache-snapshot gc）");
+
+    # --- P3 预热状态 ---
+    my %warm = try { Precache::Warm::warm-status() } // %();
+    my Str $warm-root-env = (%*ENV<PRECACHE_WARM_ROOT> // '').Str;
+    if (%warm<exists> // False) {
+        my %lp = %(%warm<last_plan> // %());
+        my Str $ch-str = @(%lp<changed> // ()).join(',');
+        my Str $af-str = @(%lp<affected> // ()).join(',');
+        @out.push("warm: root={%warm<root> // '?'} gen={%warm<generation> // 0} files={%warm<file_count> // 0} "
+            ~ "last_plan=changed({$ch-str})/affected({$af-str}) done={%lp<done> // 0} failed={%lp<failed> // 0}");
+    }
+    elsif $warm-root-env.chars {
+        @out.push("warm: enabled root={$warm-root-env}（暂无 warm-state.json；daemon 周期轮询后将生成）");
+    }
+    else {
+        @out.push('warm: 未启用（PRECACHE_WARM_ROOT 未设置）');
+    }
 
     @out.List;
 }

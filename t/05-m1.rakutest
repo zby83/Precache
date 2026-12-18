@@ -1,6 +1,7 @@
 use Test;
 use lib 'lib';
 use Precache::Paths;
+use JSON::Fast;
 
 # M1 端到端：client shim + daemon + 单 worker(shared) + eval 协议。
 # 降级路径（无 daemon / PRECACHE_DISABLE）单独测：G5 硬约束。
@@ -23,6 +24,17 @@ sub shim-run(*@args --> List) {
 
 END {
     try { $tmp.dir».unlink; $tmp.rmdir }
+}
+
+# ---- Tier 0：--version 本地短路（无 daemon 也能直接返回 Precache 版本） ----
+{
+    my $meta = from-json($root.add('META6.json').slurp(:enc('utf8')));
+    for '--version', '-V', '-v', 'version' -> $flag {
+        my ($code, $out, $err) = shim-run($flag);
+        is $code, 0, "$flag 本地短路 exit 0";
+        is $out.trim, 'precache ' ~ $meta<version>, "$flag 输出 Precache 版本";
+        is $err, '', "$flag 无 stderr";
+    }
 }
 
 # ---- 降级：没有 daemon / runtime.json → 原生 raku 直跑（G5） -----------------

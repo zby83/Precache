@@ -1,0 +1,154 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Warm;
+
+# 0.12.0 —— Precache::Warm（P3 MVP）：依赖扫描/反向闭包/拓扑计划/预热执行/失败重试/CLI。
+
+my $dir = $*TMPDIR.add("precache-warm-{$*PID}");
+$dir.mkdir;
+($dir.add('lib')).mkdir;
+LEAVE {
+    if $dir.d {
+        sub rm(IO::Path $d) {
+            for $d.dir -> $e { if $e.d { rm($e) } else { try $e.unlink } }
+            try $d.rmdir;
+        }
+        rm($dir);
+    }
+}
+
+$dir.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 1 }
+RAKU
+$dir.add('lib/Bar.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Bar;
+use Foo;
+our sub bar-val() is export { Foo::foo-val() + 1 }
+RAKU
+$dir.add('lib/Baz.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Baz;
+use Bar;
+our sub baz-val() is export { Bar::bar-val() + 1 }
+RAKU
+$dir.add('lib/Other.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Other;
+our sub other-val() is export { 9 }
+RAKU
+
+my %g = scan-project($dir.Str);
+is %g<modules>.keys.elems, 4, '发现 4 个模块';
+ok (%g<modules><Foo>:exists) && (%g<modules><Bar>:exists) && (%g<modules><Baz>:exists) && (%g<modules><Other>:exists),
+    '模块名 Foo/Bar/Baz/Other';
+is-deeply %g<modules><Bar><deps>.List, ('Foo',).List, 'Bar deps=[Foo]';
+is-deeply %g<modules><Foo><deps>.List, ().List, 'Foo 无项目内依赖';
+ok (%g<reverse><Foo> // ()).List.first({ $_ eq 'Bar' }).defined, 'reverse[Foo] 含 Bar';
+ok (%g<reverse><Bar> // ()).List.first({ $_ eq 'Baz' }).defined, 'reverse[Bar] 含 Baz';
+
+my @aff = affected-closure(%g, ('Foo',));
+is-deeply @aff.List, ('Foo', 'Bar', 'Baz').List, 'Foo 变更闭包 = Foo,Bar,Baz（依赖先行）';
+my @aff-other = affected-closure(%g, ('Other',));
+is-deeply @aff-other.List, ('Other',).List, 'Other 变更闭包仅 Other';
+
+my Str $state = $dir.add('warm-state.json').Str;
+my $plan = plan-warm($dir.Str, :state-file($state));
+is $plan<changed>.elems, 4, '首次 plan changed=4（全量）';
+is $plan<affected>.elems, 4, '首次 plan affected=4';
+nok $state.IO.e, 'dry-run/plan 不创建状态文件';
+
+my $dry = run-warm(:root($dir.Str), :state-file($state), :dry-run(True));
+ok $dry<ok>, 'dry-run ok';
+is $dry<done>, 0, 'dry-run done=0';
+is $dry<results>.grep({ .<status> eq 'planned' }).elems, 4, 'dry-run 4 planned';
+nok $state.IO.e, 'dry-run 不写状态文件';
+
+my $run = run-warm(:root($dir.Str), :state-file($state));
+ok $run<ok>, '首次真实预热 ok';
+is $run<done>, 4, '首次 done=4';
+is $run<failed>, 0, '首次 failed=0';
+ok $state.IO.e, '状态文件已写';
+my $st = warm-status(:state-file($state));
+ok $st<exists>, 'warm-status exists';
+is $st<file_count>, 4, '状态记录 4 个文件 hash';
+is $st<generation>, 1, 'generation=1';
+
+# 修改 Foo：只应预热 Foo + 反向依赖 Bar/Baz，不碰 Other
+sleep 0.05;
+$dir.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 2 }
+RAKU
+my $plan2 = plan-warm($dir.Str, :state-file($state));
+is-deeply $plan2<changed>.List, ('Foo',).List, '修改 Foo 后 changed=[Foo]';
+is-deeply $plan2<affected>.List, ('Foo', 'Bar', 'Baz').List, 'affected=[Foo,Bar,Baz]（不含 Other）';
+my $run2 = run-warm(:root($dir.Str), :state-file($state));
+ok $run2<ok>, '增量预热 ok';
+is $run2<done>, 3, '增量 done=3';
+is $run2<results>.grep({ .<module> eq 'Other' }).elems, 0, '增量不重编 Other';
+is warm-status(:state-file($state))<generation>, 2, 'generation=2';
+
+my $run3 = run-warm(:root($dir.Str), :state-file($state));
+ok $run3<ok>, '无变化预热 ok';
+is $run3<affected>.elems, 0, '无变化 affected 为空';
+is $run3<done>, 0, '无变化 done=0';
+
+# 失败模块不推进 hash，下次重试
+my $bdir = $dir.add('badproj');
+$bdir.mkdir;
+($bdir.add('lib')).mkdir;
+$bdir.add('lib/Good.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Good;
+our sub good-ok() is export { 1 }
+RAKU
+$bdir.add('lib/Bad.rakumod').spurt('unit module Bad;' ~ "\n" ~ 'our sub bad-oops( {' ~ "\n", :enc('utf8'));
+my $bstate = $dir.add('bad-state.json').Str;
+my $br = run-warm(:root($bdir.Str), :state-file($bstate));
+nok $br<ok>, '含语法错误项目预热 ok=false';
+is $br<failed>, 1, 'Bad failed=1';
+is $br<done>, 1, 'Good done=1';
+ok $br<results>.first({ .<module> eq 'Bad' && .<status> eq 'failed' }).defined, 'Bad 结果 failed';
+ok $br<results>.first({ .<module> eq 'Bad' })<error>.contains('SORRY') || $br<results>.first({ .<module> eq 'Bad' })<error>.chars > 0, 'Bad 带 error 摘要';
+my $bst = warm-status(:state-file($bstate));
+is $bst<file_count>, 1, '失败模块未写入 hash（只记录 Good）';
+my $bplan = plan-warm($bdir.Str, :state-file($bstate));
+ok $bplan<affected>.first({ $_ eq 'Bad' }).defined, 'Bad 下次仍在 affected 中重试';
+
+# CLI
+my $raku := $*EXECUTABLE.absolute.Str;
+my $cli := $*PROGRAM.IO.parent.parent.add('bin/precache-warm').absolute.Str;
+sub run-cli(*@args --> Hash) {
+    my $p = run $raku, $cli, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+{
+    my %r = run-cli("--root={$dir.Str}", '--once', '--dry-run', "--state-file={$state}", '--json');
+    is %r<exitcode>, 0, 'CLI warm --once --dry-run --json exit 0';
+    my $j = from-json(%r<out>);
+    is $j<schema>, 'precache-warm-1', 'CLI schema';
+    ok $j<dry_run>, 'CLI dry_run=true';
+}
+{
+    my %r = run-cli('--status', "--state-file={$state}", '--json');
+    is %r<exitcode>, 0, 'CLI status --json exit 0';
+    my $j = from-json(%r<out>);
+    ok $j<exists>, 'CLI status exists';
+    is $j<generation>, 3, 'CLI status generation=3（run3 无变化也递增）';
+}
+{
+    my %r = run-cli('--status', "--state-file={$state}");
+    is %r<exitcode>, 0, 'CLI status 文本 exit 0';
+    ok %r<out>.contains('warm state:'), 'CLI status 文本含 warm state';
+}
+{
+    my %r = run-cli('--bogus', '--json');
+    is %r<exitcode>, 2, 'CLI 未知参数 exit 2';
+}
+{
+    my %r = run-cli("--root={$dir.add('nope').Str}", '--once', '--json');
+    is %r<exitcode>, 2, 'CLI 不存在目录 exit 2';
+    my $j = from-json(%r<out>);
+    nok $j<ok>, 'CLI 不存在目录 ok=false';
+}
+
+done-testing;

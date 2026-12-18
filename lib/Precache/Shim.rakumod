@@ -4,6 +4,7 @@ unit module Precache::Shim;
 # 这样 bin 脚本每次编译的成本压到最低，逻辑都在可预编译的模块里（lib/.precomp）。
 #
 # 请求形态（M1 后扩展）：
+#   precache --version             Tier 0 本地短路，读 META6.json 打印版本（不进 daemon）
 #   precache -e '<code>'            eval 请求（worker EVAL 求值）
 #   precache <script> [args...]     script 请求（worker 当脚本文件执行，捕获 exit）
 # 其余（-I / -M 等编译器开关）仍透明降级。
@@ -14,6 +15,26 @@ use Precache::Proto;
 use Precache::Paths;
 use Precache::Metrics;
 use JSON::Fast;
+
+#| Precache 版本（单一事实源 META6.json）：开发态从模块位置推仓库根，
+#| 安装态没有仓库根时回退 distribution 元数据；都拿不到 = unknown。
+sub precache-version(--> Str) {
+    for $?FILE.IO.parent.parent.parent.add('META6.json'),
+        $?FILE.IO.parent.parent.add('META6.json') -> $p {
+        next unless $p.f;
+        my $data;
+        try { $data = from-json($p.slurp(:enc('utf8'))); CATCH { default { Nil } } };
+        return ~$data<version> if $data ~~ Hash && $data<version>.defined;
+    }
+    my $dist = try {
+        $*REPO.resolve(
+            CompUnit::DependencySpecification.new(:short-name<Precache>)
+        ).distribution;
+    };
+    my $v := $dist.defined && $dist.meta ~~ Hash ?? $dist.meta<version> !! Nil;
+    return ~$v if $v.defined;
+    'unknown';
+}
 
 sub degrade(@args, Str $reason --> Nil) {
     Precache::Metrics::append(%( op => 'degrade', reason => $reason, degraded => True ));
@@ -344,6 +365,13 @@ our sub shim-main(@args --> Int:D) is export {
         Precache::Metrics::append(%( op => 'degrade', reason => $reason, degraded => True ));
         if $has-stdin { run-direct-with-stdin(@direct, $stdin) }
         degrade(@direct, $reason);
+    }
+
+    # ---- Tier 0：版本本地短路（不进 daemon，也不受 PRECACHE_DISABLE 影响）----
+    if @args.elems == 1 && @args[0].Str (elem) any(<--version -V -v version>) {
+        $*OUT.say('precache ' ~ precache-version());
+        $*OUT.flush;
+        return 0;
     }
 
     if (%*ENV<PRECACHE_DISABLE> // '') ne '' {

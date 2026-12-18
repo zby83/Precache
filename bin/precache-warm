@@ -1,0 +1,152 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-warm —— P3 事件驱动预编译调度 CLI（MVP：一次性扫描/预热 + 状态查询）
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use JSON::Fast;
+use Precache::Warm;
+
+sub usage(--> Nil) {
+    print qq:to/HELP/;
+    precache-warm — 预编译预热调度（P3 MVP）
+
+    用法：
+      precache-warm --root=DIR --once [--dry-run] [--state-file=FILE] [--json]
+      precache-warm --status [--state-file=FILE] [--json]
+      precache-warm --root=DIR --watch [--interval=2] [--dry-run] [--state-file=FILE] [--json]
+
+    说明：
+      --root=DIR       项目根（含 lib/）
+      --once           扫描一次并执行预热后退出
+      --watch          循环轮询（每 --interval 秒）直到 Ctrl+C
+      --dry-run        只给出计划（changed/affected），不执行 precompile，不更新状态
+      --status         查看 warm-state.json 摘要
+      --state-file=FILE 默认 <PRECACHE_HOME>/warm-state.json
+      --interval=N     轮询间隔秒（默认 2）
+      --debounce=N     文件变化去抖秒数（默认 1，watch）
+      --max-ticks=N    最多轮询 N 次后退出（默认 0 = 不限制；测试/有限轮询用）
+      --json           机器可读 JSON（schema=precache-warm-1）
+    HELP
+}
+
+my Bool $as-json = False;
+my Bool $once = False;
+my Bool $watch = False;
+my Bool $dry-run = False;
+my Bool $status = False;
+my Str $root = '.';
+my Str $state-file = '';
+my Int $interval = 2;
+my Int $debounce = 1;
+my Int $max-ticks = 0;
+my Int $timeout = 120;
+
+for @*ARGS -> $a {
+    given $a {
+        when '--json' { $as-json = True }
+        when '--once' { $once = True }
+        when '--watch' { $watch = True }
+        when '--dry-run' { $dry-run = True }
+        when '--status' { $status = True }
+        when '--help' | '-h' { usage(); exit 0 }
+        when /^ '--root=' (.+) $/ { $root = ~$0 }
+        when /^ '--state-file=' (.+) $/ { $state-file = ~$0 }
+        when /^ '--interval=' (\d+) $/ { $interval = max(1, +$0) }
+        when /^ '--debounce=' (\d+) $/ { $debounce = +$0 }
+        when /^ '--max-ticks=' (\d+) $/ { $max-ticks = max(0, +$0) }
+        when /^ '--timeout=' (\d+) $/ { $timeout = max(1, +$0) }
+        default {
+            if $as-json {
+                say to-json(%( schema => 'precache-warm-1', ok => False, error => "未知参数：$a" ), :sorted-keys);
+            }
+            else {
+                note "未知参数：$a";
+            }
+            exit 2;
+        }
+    }
+}
+
+my sub fail(Str:D $msg, Int:D $code = 2 --> Nil) {
+    if $as-json { say to-json(%( schema => 'precache-warm-1', ok => False, error => $msg ), :sorted-keys) }
+    else { note $msg }
+    exit $code;
+}
+
+if $status {
+    my $st = try { Precache::Warm::warm-status(:$state-file) };
+    my $err = $!;
+    fail("status 失败：{$err.message}") if $err.defined;
+    if $as-json {
+        say to-json($st, :sorted-keys);
+    }
+    else {
+        if !$st<exists> {
+            say "warm state: (none) {$st<state_file>}";
+        }
+        else {
+            say "warm state: {$st<state_file>} root={$st<root>} gen={$st<generation>} files={$st<file_count>} updated={$st<updated_at>}";
+            my %lp = %($st<last_plan> // %());
+            say "  last plan: changed=" ~ @(%lp<changed> // ()).join(',')
+                ~ " affected=" ~ @(%lp<affected> // ()).join(',')
+                ~ " done=%lp<done> failed=%lp<failed>";
+        }
+    }
+    exit 0;
+}
+
+unless $once || $watch {
+    # 默认按 once 处理（方便脚本调用）；需常驻时显式 --watch
+    $once = True;
+}
+
+my Int $code = 0;
+if $once {
+    my $res = try { Precache::Warm::run-warm(:$root, :$state-file, :$dry-run, :$timeout) };
+    my $err = $!;
+    fail("warm 失败：{$err.message}") if $err.defined;
+    if $as-json {
+        say to-json($res, :sorted-keys);
+    }
+    else {
+        say "warm ({$res<root>}): changed=" ~ @($res<changed>).join(',')
+            ~ " affected=" ~ @($res<affected>).join(',')
+            ~ " done={$res<done>} failed={$res<failed>}"
+            ~ ($res<dry_run> ?? ' (dry-run)' !! '');
+        for @($res<results>) -> $r {
+            say "  {$r<status>}  {$r<module>}" ~
+                (($r<elapsed_ms> // Any).defined ?? "  {$r<elapsed_ms>}ms" !! '') ~
+                (($r<error> // '').chars ?? "  {$r<error>}" !! '');
+        }
+    }
+    $code = $res<ok> ?? 0 !! 1;
+}
+elsif $watch {
+    # 文件轮询：mtime/size 变化才触发；去抖 debounce 秒；最多 max-ticks 次
+    my $on-event = -> %ev {
+        if $as-json {
+            my %out = %ev.Hash;
+            %out<schema> = 'precache-warm-1';
+            %out<kind> = 'watch-event';
+            say to-json(%out, :sorted-keys);
+        }
+        else {
+            say "warm watch tick {%ev<tick>}: affected=" ~ @(%ev<affected> // ()).join(',')
+                ~ " done={%ev<done>} failed={%ev<failed>}";
+        }
+    };
+    my $res = try {
+        Precache::Warm::watch-warm(
+            :$root, :state-file($state-file), :$interval, :$debounce,
+            :max-ticks($max-ticks), :dry-run($dry-run), :$timeout, :$on-event
+        );
+    };
+    my $err = $!;
+    fail("watch 失败：{$err.message}") if $err.defined;
+    if $as-json && $max-ticks > 0 {
+        say to-json($res, :sorted-keys);
+    }
+    $code = 0;
+}
+exit $code;

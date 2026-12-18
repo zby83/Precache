@@ -1,0 +1,70 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-xray —— Precache 预编译 X-Ray（P2）CLI
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use JSON::Fast;
+use Precache::XRay;
+
+sub usage(--> Nil) {
+    print qq:to/HELP/;
+    precache-xray — 预编译 X-Ray（启动/预编译发生了什么）
+
+    用法：
+      precache-xray [--module-log=FILE] [--startup-json=FILE]
+                    [--compile-profile=FILE] [--prof=CMD] [--json]
+
+    输入至少一个：
+      --module-log=FILE      RAKUDO_MODULE_DEBUG=1 日志
+      --startup-json=FILE    Prof startup JSON（schema prof-json-1）
+      --compile-profile=FILE 编译 profile（.sql/.db，经 prof CLI 转换）
+      --prof=CMD             指定 prof 命令/脚本路径
+      --json                 机器可读 JSON（schema precache-xray-1）
+    HELP
+}
+
+my Bool $as-json = False;
+my Str $module-log = '';
+my Str $startup-json = '';
+my Str $compile-profile = '';
+my Str $prof = '';
+
+for @*ARGS -> $a {
+    given $a {
+        when '--json' { $as-json = True }
+        when '--help' | '-h' { usage(); exit 0 }
+        when /^ '--module-log=' (.+) $/ { $module-log = ~$0 }
+        when /^ '--startup-json=' (.+) $/ { $startup-json = ~$0 }
+        when /^ '--compile-profile=' (.+) $/ { $compile-profile = ~$0 }
+        when /^ '--prof=' (.+) $/ { $prof = ~$0 }
+        default {
+            note "未知参数：$a";
+            exit 2;
+        }
+    }
+}
+
+my $report = try {
+    Precache::XRay::xray-report(
+        :$module-log, :$startup-json, :$compile-profile, :$prof
+    );
+};
+my $err = $!;
+if $err.defined {
+    if $as-json {
+        say to-json(%( schema => 'precache-xray-1', ok => False, error => $err.message.Str ), :sorted-keys);
+    }
+    else {
+        note "xray 失败：{$err.message}";
+    }
+    exit 2;
+}
+
+if $as-json {
+    say to-json($report, :sorted-keys);
+}
+else {
+    .say for Precache::XRay::format-report($report);
+}
+exit 0;

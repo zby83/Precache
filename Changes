@@ -1,5 +1,50 @@
 # Changes
 
+## 0.15.0 - 2026-12-18
+
+- **CLI `--version` Tier 0 本地短路**
+  - `precache --version` / `-V` / `-v` / `version` 直接读 `META6.json` 打印 `precache <版本>`，不进 daemon、不受 `PRECACHE_DISABLE` 影响；安装态回退 distribution 元数据。
+  - 正式收录 v0.11.0–v0.14.0 的 `Precache::XRay`、`Precache::Warm` 与 daemon 预热集成。
+  - 测试 `t/05-m1.rakutest`：新增 12 条断言覆盖 `--version` / `-V` / `-v` / `version`。
+
+## 0.14.0 - 2026-12-18
+
+- **P3 集成增强：worker 联动 + 文件轮询 + Reku 依赖图**
+  - **worker 联动**：daemon 预热完成且 `done>0`、存在 shared/pending worker 或 preload 模块时，调用 `start-rotation()` 蓝绿轮换（下一次请求切到加载新 precomp 的 worker）；`status.warm` 增加 `refresh_count` / `last_refresh_at`；预热失败清空 `warm-last-stamp` 便于下轮重试。
+  - **文件轮询**：`Precache::Warm::file-stamp`（模块 mtime+size 指纹）与 `stamp-diff`；daemon 每 interval 只比对指纹，无变化不 spawn `precache-warm`（warm-state generation 不增长）；新增 `watch-warm`（去抖 debounce、变化才 run-warm、`max-ticks` 有限轮询）；CLI `precache-warm --watch` 改用 watch-warm，新增 `--debounce=N`、`--max-ticks=N`。
+  - **Reku 依赖图**：`scan-project` 默认优先调 `reku deps <root> --json`（查找顺序 `PRECACHE_REKU` → 兄弟目录 Reku → 内部回退），用 Reku 提取的 `modules.deps` 覆盖内部 `use/require` 结果，返回 `deps_source`（reku/internal）。
+  - 测试 `t/17-worker-warm.rakutest`：28 断言（文件指纹/stamp-diff/watch-warm、Reku/回退 deps、daemon worker 联动、无变化轮询跳过、修改 Foo 增量预热 + 二次联动）。
+
+## 0.13.0 - 2026-12-18
+
+- **P3 集成：daemon 后台周期预热 + status/doctor 展示**
+  - daemon：`use Precache::Warm`；当 `PRECACHE_WARM_ROOT` 非空且 `PRECACHE_WARM_INTERVAL_S`（默认 5）>0 时，主循环每隔 interval 在后台线程执行 `precache-warm --root=... --once --state-file=... --json`；同一时刻仅一个预热任务（`$warm-running`），不阻塞请求循环。
+  - `status` op 增加 `warm` 段：enabled / root / interval_s / running / state_file / status（warm-status 摘要）/ last（最近一次 run JSON 摘要）。
+  - `Precache::Doctor::check` 增加 `warm:` 行：有状态时展示 root/gen/files/last_plan changed/affected/done/failed；`PRECACHE_WARM_ROOT` 已设但暂无状态时说明等待生成；未启用时明确提示。
+  - 测试 `t/16-daemon-warm.rakutest`：24 断言（真实起 daemon，首次后台预热、status.warm 段、doctor warm 行、修改 Foo 后增量只重编 Foo+Bar、未启用提示）。
+
+## 0.12.0 - 2026-12-18
+
+- **事件驱动预热调度 MVP（P3）：`Precache::Warm` + `bin/precache-warm`**
+  - `scan-project`：扫描 `<root>/lib` 下 `.rakumod/.pm6` 模块；模块名由相对路径推导；提取 `use/require` 依赖（排除 v6/lib/experimental/Test 等 pragma）；构建反向依赖表 `reverse`。
+  - `affected-closure`：变更模块 + 传递反向依赖；按拓扑顺序（被依赖者先）返回。
+  - `plan-warm` / `run-warm`：内容 sha1 判定 changed（首次/root 变化 → 全量）；dry-run 只计划不执行不写状态；真实执行逐模块 `raku -I<lib> -e 'use <Mod>;'`，失败不推进 hash 以便下次重试；未受影响模块 hash 同步；状态写 `PRECACHE_HOME/warm-state.json`（含 generation/last_plan/last_results/files）。
+  - `warm-status`：读取状态摘要。
+  - CLI `precache-warm`：`--root=DIR --once [--dry-run] [--json]`、`--status [--json]`、`--watch --interval=N`、`--state-file=FILE`。
+  - 测试 `t/15-warm.rakutest`：49 断言（依赖图/拓扑闭包/dry-run/增量只重编受影响/无变化空跑/失败不推进 hash/CLI）。
+
+## 0.11.0 - 2026-12-18
+
+- **预编译 X-Ray（P2 落地）：`Precache::XRay` + `bin/precache-xray`**
+  - `parse-module-log`：解析 `RAKUDO_MODULE_DEBUG=1` 日志（`Loading precompiled` + 下一行路径、`Precompiling <源>`、`try-load source at <源>`）→ events + counts。
+  - `xray-report`：组合三类输入（`--module-log` / `--startup-json` / `--compile-profile`，至少一个）：
+    - module log → counts、events、top_try_load、top_precompile；
+    - startup JSON → compile 摘要（total/spesh/routines/top 精简）；
+    - `--compile-profile` → 自动找外部 `prof` CLI（`PRECACHE_PROF` → 兄弟目录 `../Prof/bin/prof` → PATH）调用 `prof startup --json`，不硬依赖 Prof/DB::SQLite；
+    - hints：全命中健康 / 命中+重编 / 现场 precompile / 无反序列化提示。
+  - `format-report`：文本报告（module log 计数/top、compile 摘要/top、hints）；`--json` schema `precache-xray-1`。
+  - 测试 `t/14-xray.rakutest`：35 断言（日志解析、健康/混合 hints、startup-json、错误路径、CLI JSON/文本）。
+
 ## 0.10.2 - 2026-12-17
 
 - **清理 `zef install .` 测试输出噪音**

@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.10.2**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.15.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -27,6 +27,11 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | 预加载管线（M6 消费侧） | ✅ `Precache::Preload`：env(`PRECACHE_PRELOAD`) > `precache.json` preload > `reach`（调 `reku reach`）> RakuPM manifest 四源；`confidence != certain` 退化全量；worker 起时 `require` 预加载；doctor / status op 展示 |
 | RakuPM manifest + `run --manifest`（v0.9.0） | ✅ `Precache::Manifest` 校验（平台五键/tag、`bundle_id` 复算、provides.precomp 文件、bundle 目录 tag）；`precache run --manifest <path> -- <entry> [args...]` → daemon `run-manifest` op；worker 带 `-I<include>` + preload CSV，cwd/stdin/exit 语义一致；校验失败/daemon 不在透明直跑且不重复副作用；status/doctor 展示 `bundles`（bundle_id/package/platform/preload/hits/failures） |
 | 语义 profile + `precache exec`（v0.10.0） | ✅ `Precache::Manifest` 校验/匹配 `profiles`（声明式 `match.argv`、`{bind}`、adapter 必须在 provides、profiles 纳入 bundle_id）；新增 `Precache::ProfileWorker`（bootstrap 编译期 `use <adapter>` 绑定 handler，结构化 fallback / out+err+exit）；daemon `profile-exec` 常驻 worker 池/超时/清理；`precache exec --manifest <path> --direct <entry> -- <argv...>` 命中走语义 worker，未命中/失败/adapter fallback 只直跑一次（G5）；status/doctor/metrics 展示 `profile_workers`/hits/failures/last_reason |
+| 预编译 X-Ray（v0.11.0，P2） | ✅ `Precache::XRay` + `bin/precache-xray`：解析 `RAKUDO_MODULE_DEBUG` 的 `Loading precompiled`/`Precompiling`/`try-load source at` 事件与计数、top 源；消费 Prof startup JSON（`--startup-json` 或经 `--compile-profile` 调 `prof startup`）；hints（全命中健康/命中+重编/现场 precompile/无反序列化提示）；`--json` schema `precache-xray-1`；仅依赖 JSON::Fast，不硬依赖 Prof |
+| 事件驱动预热调度（v0.12.0，P3 MVP） | ✅ `Precache::Warm` + `bin/precache-warm`：扫描项目 `lib/` 模块及 `use/require` 依赖 → 反向依赖传递闭包（拓扑顺序，依赖先行）；按内容 hash 判定变更模块；`--once`/`--watch`、`--dry-run`、`--status`、`--json`（schema `precache-warm-1`）；状态写 `PRECACHE_HOME/warm-state.json`（失败模块不推进 hash 下次重试；dry-run 不写状态） |
+| P3 集成（v0.13.0） | ✅ daemon 集成：`PRECACHE_WARM_ROOT` 非空时主循环按 `PRECACHE_WARM_INTERVAL_S`（默认 5s）后台触发 `precache-warm --once`（单任务不重叠、不阻塞主循环）；`status` op 增加 `warm` 段（enabled/root/interval_s/running/state_file/status/last）；`doctor check` 增加 `warm:` 行（root/gen/files/last_plan done/failed；未启用明确提示） |
+| P3 增强（v0.14.0） | ✅ worker 联动：预热 done>0（且存在 preload/worker）时触发 `start-rotation()` 蓝绿轮换，下次请求使用加载新 precomp 的 worker；status.warm 增加 `refresh_count`/`last_refresh_at`；✅ 文件轮询：`Precache::Warm::file-stamp`（mtime+size）与 `stamp-diff`，daemon 无变化跳过 spawn（generation 不增长），`watch-warm` 去抖 + 变化才运行（CLI `--debounce`/`--max-ticks`）；✅ 依赖图：`scan-project` 优先调 `reku deps --json`（`PRECACHE_REKU` / 兄弟目录 Reku / 回退内部 use/require），返回 `deps_source` |
+| CLI 版本参数（v0.15.0） | ✅ Tier 0 本地短路：`precache --version` / `-V` / `-v` / `version` 直接读 `META6.json` 打印 `precache <版本>`，不进 daemon、不受 `PRECACHE_DISABLE` 影响；安装态回退 distribution 元数据 |
 
 ## 快速开始（M1）
 

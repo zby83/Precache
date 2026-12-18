@@ -1,0 +1,157 @@
+use Test;
+use lib 'lib';
+use Precache::Paths;
+use Precache::Proto;
+use Precache::Doctor;
+use JSON::Fast;
+
+# 0.13.0 —— P3 集成：daemon 后台周期预热（PRECACHE_WARM_ROOT）+ status.warm + doctor warm 行。
+
+my $tmp = $*TMPDIR.add("precache-daemon-warm-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+my $started-daemon;
+my %saved-env;
+for <PRECACHE_HOME PRECACHE_WARM_ROOT PRECACHE_WARM_INTERVAL_S PRECACHE_IDLE_EXIT_S PRECACHE_PRELOAD> -> $k {
+    %saved-env{$k} = %*ENV{$k};
+}
+END {
+    try { $started-daemon.kill if $started-daemon.defined };
+    for %saved-env.kv -> $k, $v {
+        if $v.defined { %*ENV{$k} = $v } else { %*ENV{$k}:delete }
+    }
+    try { rm-tree($tmp) };
+}
+
+my $home = $tmp.add('home');
+$home.mkdir;
+my $proj = $tmp.add('proj');
+$proj.mkdir;
+($proj.add('lib')).mkdir;
+$proj.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 1 }
+RAKU
+$proj.add('lib/Bar.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Bar;
+use Foo;
+our sub bar-val() is export { Foo::foo-val() + 1 }
+RAKU
+
+%*ENV<PRECACHE_HOME> = $home.Str;
+%*ENV<PRECACHE_WARM_ROOT> = $proj.Str;
+%*ENV<PRECACHE_WARM_INTERVAL_S> = '1';
+%*ENV<PRECACHE_IDLE_EXIT_S> = '0';
+%*ENV<PRECACHE_PRELOAD>:delete;
+
+runtime-file.unlink if runtime-file.e;
+my $daemon = Proc::Async.new($exe, $daemon-script);
+$started-daemon = $daemon;
+my $done = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 25 { sleep 0.2 }
+ok runtime-file.e, 'daemon 写出 runtime.json';
+
+my $state-file = $home.add('warm-state.json');
+
+sub read-state(--> Hash) {
+    return %() unless $state-file.e;
+    my $j = try from-json($state-file.slurp(:enc<utf8>));
+    $j.defined && $j ~~ Hash ?? $j.Hash !! %();
+}
+sub wait-state(&pred, Int $seconds = 25 --> Hash) {
+    my $t = now;
+    loop {
+        my %st = read-state();
+        return %st if %st.elems && pred(%st);
+        return %() if (now - $t) > $seconds;
+        sleep 0.25;
+    }
+}
+sub daemon-status(--> Hash) {
+    my $info = from-json(runtime-file.slurp(:enc<utf8>));
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $f = $rd.next-frame // %();
+    $f ~~ Hash ?? $f.Hash !! %();
+}
+
+# 首次后台预热：state 出现且 generation >=1，Foo/Bar 都预热成功
+my %st1 = wait-state(-> %st { (%st<generation> // 0) >= 1 && (%st<last_plan><done> // 0) >= 2 }, 30);
+ok %st1.elems > 0, 'daemon 后台触发首次预热并写出 warm-state.json';
+is %st1<root>, $proj.absolute.Str, 'warm-state.root 为 PRECACHE_WARM_ROOT';
+is %st1<last_plan><done>, 2, '首次 done=2（Foo+Bar）';
+is %st1<last_plan><failed>, 0, '首次 failed=0';
+ok (%st1<files>:exists) && %st1<files>.keys.elems == 2, 'state.files 记录 2 个模块 hash';
+
+# status op 含 warm 段
+my $ok-status = False;
+my %app;
+for 1..30 -> $i {
+    %app = daemon-status();
+    if (%app<warm> // Empty) ~~ Hash && (%app<warm><status><exists> // False)
+       && (%app<warm><running> // True) == False
+       && (%app<warm><last> // Empty) ~~ Hash {
+        $ok-status = True;
+        last;
+    }
+    sleep 0.25;
+}
+ok $ok-status, 'status op 返回 warm 段且任务完成';
+ok %app<warm><enabled>, 'status.warm.enabled=true';
+is %app<warm><root>, $proj.absolute.Str, 'status.warm.root 正确';
+is %app<warm><interval_s>, 1, 'status.warm.interval_s=1';
+is %app<warm><status><exists>, True, 'status.warm.status.exists=true';
+ok (%app<warm><status><generation> // 0) >= 1, 'status.warm.status.generation >= 1';
+ok (%app<warm><last><ok> // False), 'status.warm.last.ok=true';
+ok (%app<warm><last><affected> // Empty) ~~ Positional, 'status.warm.last.affected 为数组';
+
+# doctor 展示 warm 行（后台可能已进入下一轮空跑，generation/done 只做存在性断言）
+{
+    my @lines = Precache::Doctor::check();
+    my $warm-line = @lines.first({ .starts-with('warm:') });
+    ok $warm-line.defined, 'doctor 输出 warm 行';
+    ok $warm-line.contains('gen='), 'doctor warm 行含 gen=';
+    ok $warm-line.contains('files=2'), 'doctor warm 行含 files=2';
+    ok $warm-line.contains('done='), 'doctor warm 行含 done=';
+}
+
+# 修改 Foo → 下一轮后台预热只重编 Foo + Bar，generation 增加
+sleep 0.05;
+$proj.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub foo-val() is export { 2 }
+RAKU
+my %st2 = wait-state(-> %st { (%st<generation> // 0) >= 2 && (%st<last_plan><done> // 0) == 2 }, 30);
+ok %st2.elems > 0, '修改 Foo 后 daemon 后台触发增量预热';
+is-deeply @(%st2<last_plan><changed> // ()).List, ('Foo',).List, '增量 changed=[Foo]';
+is-deeply @(%st2<last_plan><affected> // ()).List, ('Foo', 'Bar').List, '增量 affected=[Foo,Bar]';
+is %st2<last_plan><done>, 2, '增量 done=2';
+is %st2<last_plan><failed>, 0, '增量 failed=0';
+
+# warm 未启用时 doctor 明确显示
+{
+    %*ENV<PRECACHE_WARM_ROOT>:delete;
+    my $tmp-home = $tmp.add('home-empty');
+    $tmp-home.mkdir;
+    my $old-home = %*ENV<PRECACHE_HOME>;
+    %*ENV<PRECACHE_HOME> = $tmp-home.Str;
+    my @lines = Precache::Doctor::check();
+    ok @lines.first({ .contains('warm:') && .contains('未启用') }).defined, 'doctor 未设置 PRECACHE_WARM_ROOT 显示未启用';
+    %*ENV<PRECACHE_HOME> = $old-home;
+}
+
+# 收尾
+try $started-daemon.kill;
+sleep 0.3;
+done-testing;
