@@ -112,6 +112,8 @@ elsif $res<ok> {
           ~ " / in: " ~ (@(%h<reachable_in>).join(',') || '-')
           ~ "  {%h<module>}  {%h<file>}";
     }
+    say "  profiles_draft: executable bindings " ~ @($res<profiles_draft><bindings> // ()).elems
+      ~ " (adapter {$res<profiles_draft><adapter><module> // '?'}::{$res<profiles_draft><adapter><handler> // '?'})";
     say "  meta6_draft (raku-pm.precache):";
     say to-json($res<meta6_draft>, :sorted-keys).lines.map({ "    " ~ $_ }).join("\n");
     for @($res<warnings>) -> $w { say "  warning: {$w}" }

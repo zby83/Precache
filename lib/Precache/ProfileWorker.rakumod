@@ -46,6 +46,7 @@ our sub serve(&handler, Int :$port!, Str :$token = '', Str :$adapter = '' --> Ni
             binds => (%($req<binds> // %())).Hash,
             cwd => ($req<cwd> // '').Str,
             client_tty => ?($req<client_tty> // False),
+            direct => ($req<direct> // '').Str,
         );
         my $outer-out = Capture.new;
         my $outer-err = Capture.new;

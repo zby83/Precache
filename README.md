@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.19.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.20.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -10,7 +10,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
 
-## 状态（v0.10.0：语义 profile 接入 + 工具链整合 Phase 3）
+## 状态（v0.20.0：语义 profile + P4 可执行 profile 绑定）
 
 | 项 | 状态 |
 | :--- | :--- |
@@ -34,7 +34,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | CLI 版本参数（v0.15.0） | ✅ Tier 0 本地短路：`precache --version` / `-V` / `-v` / `version` 直接读 `META6.json` 打印 `precache <版本>`，不进 daemon、不受 `PRECACHE_DISABLE` 影响；安装态回退 distribution 元数据 |
 | `precache status`（v0.19.0） | ✅ 独立状态子命令：`precache status [--json]` 直连 daemon `status` op（不降级直跑、不写 metrics）；`--json` schema `precache-status-1`（契约 envelope + `running`/`reason`/`home`/`metrics` 摘要，运行中含 `pid`/`port`/`uptime_s`/`worker`/`served`/`degraded`/`preload`/`bundles`/`warm`）；daemon 未运行 exit 1 + `running=false` + `reason`（`no_runtime`/`connect_failed`/...）；`t/20-status.rakutest` 57 断言 |
 | 统一 JSON 契约（v0.18.0） | ✅ `Precache::Contract`：`precache-xray` / `precache-warm` / `precache-suggest` / `precache-doctor` 的 `--json` 输出统一附加 `schema_version: 1`、`tool: {name: "Precache", version}`、`ok`（保留既有 `schema` 名/字段）；`Precache::Metrics::append` 每行附加 `schema: "precache/metrics-event"`、`schema_version: 1`；`precache-doctor --json` 新增结构化 `check`/`--why`/`--gc`（`schema=precache-doctor-1`）；`t/19-contract.rakutest` 102 断言 |
-| P4 自动 profile 建议（v0.16.0 → v0.17.0） | ✅ `Precache::Suggest` + `bin/precache-suggest`：消费 Reku `reach --profile-suggest`（`reku-profile-suggest-1`；v0.17.0 起消费 eager/lazy 闭包与 `lazy_requires`/`routine`），支持多入口（`--entry` 可重复，省略自动取 META6 `bin`）、shared/union 闭包合并、重模块聚合诊断（含 `eager`/`eager_in`）、`raku-pm.precache` META6 草稿（`write_ready` 仅 confidence=certain）、`profiles_draft` 与 eval/version/script-run/subcommand 模板；输出 `lazy_reachable_modules`/`lazy_requires`（聚合带 entry）与 lazy warning，preload 仅覆盖 eager 闭包；`--json` schema `precache-suggest-1`、`--limit`；Reku 缺失/失败透明 `ok=false`（不硬依赖）；`t/18-suggest.rakutest` 94 断言 |
+| P4 自动 profile 建议（v0.16.0 → v0.20.0） | ✅ `Precache::Suggest` + `bin/precache-suggest`：消费 Reku `reach --profile-suggest`（`reku-profile-suggest-1`；v0.17.0 起消费 eager/lazy 闭包与 `lazy_requires`/`routine`），支持多入口（`--entry` 可重复，省略自动取 META6 `bin`）、shared/union 闭包合并、重模块聚合诊断（含 `eager`/`eager_in`）、`raku-pm.precache` META6 草稿（`write_ready` 仅 confidence=certain）；v0.20.0 起 `profiles_draft` 自动生成可执行 profile 绑定（`bindings`/`profiles` + 项目本地 adapter 模块源码，handler 按 `req<direct>` 执行入口并返回结构化 `out/err/exit`；`meta6_draft` 自动带 `provides` 与 `profiles`）；输出 `lazy_reachable_modules`/`lazy_requires`（聚合带 entry）与 lazy warning，preload 仅覆盖 eager 闭包；`--json` schema `precache-suggest-1`、`--limit`；Reku 缺失/失败透明 `ok=false`（不硬依赖）；`t/18-suggest.rakutest` 94 断言、`t/21-suggest-bindings.rakutest` 33 断言 |
 
 ## 快速开始（M1）
 

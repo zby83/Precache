@@ -1,6 +1,16 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.10.2** · 2026-12-17
+**当前版本：0.20.0** · 2026-12-21
+
+## v0.20.0 / profiles_draft 自动生成可执行 profile 绑定（2026-12-21）
+
+- `Precache::Suggest`：`profiles_draft` 由模板升级为可执行绑定：生成项目本地 adapter 模块源码
+  （`<Pkg>::PrecacheAdapter`，handler `exec-profile` 按 `req<direct>` 执行入口脚本并返回结构化
+  `out/err/exit`，缺失/失败回退 direct），输出 `executable`/`adapter`/`bindings`/`profiles`；
+  `meta6_draft` 自动带 adapter `provides` 与 `raku-pm.precache.profiles`（仍不自动写文件/META6）。
+- `precache exec` 全链路（shim → daemon `profile-exec` → `Precache::ProfileWorker`）透传 `direct`
+  入口绝对路径（可选字段，向后兼容旧 adapter）。
+- 测试：新增 `t/21-suggest-bindings.rakutest`（33 断言，含 manifest 校验与真实 daemon e2e）。
 
 ## v0.10.2 / 测试输出清理（2026-12-17）
 

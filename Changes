@@ -1,5 +1,19 @@
 # Changes
 
+## 0.20.0 - 2026-12-21
+
+- **P4：`precache-suggest` 的 `profiles_draft` 自动生成可执行 profile 绑定**
+  - `Precache::Suggest` 由 META6 包名生成项目本地 adapter 模块（如 `Demo::PrecacheAdapter`，文件 `lib/Demo/PrecacheAdapter.rakumod`），`profiles_draft` 新增：
+    - `executable: true`、`adapter`（`module`/`handler=exec-profile`/`file`/`provides`/`source`）
+    - `bindings`（4 个模板 → 可执行绑定：`executable=true`、`adapter`、`protocol=1`、`match`、`preload`、`isolation`、`warm`、`bindings.direct=true`）
+    - `profiles`（可直接写入 `raku-pm.precache.profiles` 的 profile 映射）
+  - 生成的 adapter `exec-profile` 读取 profile 请求的 `req<direct>`，以原 argv/cwd 运行入口脚本并返回结构化 `out/err/exit`；缺失 direct 或启动失败返回 `fallback`（不改变 G5）
+  - `meta6_draft` 自动包含 `provides`（adapter 模块 → 源文件）与 `raku-pm.precache.profiles`；仍不自动写文件/META6，warning 提示落地 `adapter.source` 并合并 `provides`
+  - `precache exec`：shim → daemon `profile-exec` → `Precache::ProfileWorker` 全链路透传 `direct`（入口脚本绝对路径，向后兼容可选字段）
+  - CLI 文本输出显示 `profiles_draft` 可执行绑定数量与 adapter 名称
+  - 版本同步：META6.json / README / Changes / roadmap → 0.20.0
+  - 测试：新增 `t/21-suggest-bindings.rakutest`（33 断言：绑定/adapter 源/`meta6_draft` 生成、manifest 校验、真实 daemon `precache exec` 命中 version/eval/非零 exit、无匹配直跑）；全套 21 个测试文件通过
+
 ## 0.19.0 - 2026-12-18
 
 - **新增独立 `precache status [--json]` 子命令（契约补录）**

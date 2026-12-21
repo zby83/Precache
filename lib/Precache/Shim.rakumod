@@ -200,7 +200,8 @@ sub try-serve-manifest(Str:D $manifest, Str:D $script, @script-args, Str:D $cwd,
 }
 
 #| 通用语义 profile-exec（precache exec）。返回 %(status, exit, reason, code)。
-sub try-serve-profile-exec(Str:D $manifest, @argv, Str:D $cwd, Bool :$client-tty = False --> Hash) {
+sub try-serve-profile-exec(Str:D $manifest, @argv, Str:D $cwd, Bool :$client-tty = False,
+                            Str:D :$direct = '' --> Hash) {
     my $rt = runtime-file;
     return %( status => 'unreachable', reason => 'no_runtime' ) unless $rt.e;
     my $info = try from-json($rt.slurp);
@@ -219,7 +220,7 @@ sub try-serve-profile-exec(Str:D $manifest, @argv, Str:D $cwd, Bool :$client-tty
     $sock.write(encode-frame(%(
         op => 'profile-exec', id => 1, manifest => $manifest,
         argv => [@argv>>.Str], cwd => $cwd, client_tty => $client-tty,
-        timeout_ms => $timeout,
+        direct => $direct, timeout_ms => $timeout,
     )));
     loop {
         my $f = $rd.next-frame;
@@ -381,6 +382,11 @@ our sub shim-main(@args --> Int:D) is export {
             return 2;
         }
         my @argv = $sep + 1 < @args.elems ?? @args[$sep + 1 .. *].map(*.Str).List !! ();
+        my Str $direct-abs = '';
+        if $direct-script.chars {
+            my $dio = $direct-script.IO;
+            $direct-abs = ($dio.is-absolute ?? $dio.absolute !! $*CWD.add($direct-script).absolute).Str;
+        }
         my sub direct-fallback(Str $reason) {
             Precache::Metrics::append(%( op => 'degrade', reason => $reason, degraded => True ));
             if $direct-script.chars {
@@ -401,7 +407,8 @@ our sub shim-main(@args --> Int:D) is export {
         my $tty = ?(try { $*OUT.t } // False);
         my %res = %( status => 'unreachable', reason => 'connect_failed' );
         try {
-            %res = try-serve-profile-exec($mabs, @argv, $*CWD.Str, :client-tty($tty));
+            %res = try-serve-profile-exec($mabs, @argv, $*CWD.Str, :client-tty($tty),
+                                          :direct($direct-abs));
             CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
         }
         if %res<status> eq 'unreachable' && autostart-daemon() {
@@ -410,7 +417,8 @@ our sub shim-main(@args --> Int:D) is export {
                 sleep 0.2;
                 last unless %res<status> eq 'unreachable';
                 try {
-                    %res = try-serve-profile-exec($mabs, @argv, $*CWD.Str, :client-tty($tty));
+                    %res = try-serve-profile-exec($mabs, @argv, $*CWD.Str, :client-tty($tty),
+                                                  :direct($direct-abs));
                     CATCH { default { %res = %( status => 'unreachable', reason => 'connect_failed' ) } }
                 }
             }

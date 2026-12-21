@@ -407,6 +407,7 @@ sub handle-profile-exec($conn, %req --> Nil) {
     my @argv = @(%req<argv> // ()).map(*.Str).List;
     my Str $cwd = (%req<cwd> // '').Str;
     my Bool $ctty = ?(%req<client_tty> // False);
+    my Str $direct = (%req<direct> // '').Str;
     my Int $timeout = (%req<timeout_ms> // 30000).Int;
     $timeout = 30000 if $timeout <= 0;
     my $t0 = now;
@@ -455,7 +456,7 @@ sub handle-profile-exec($conn, %req --> Nil) {
     my $payload = encode-frame(%(
         op => 'profile-exec', id => $id, profile => $pname, argv => [@argv],
         binds => (%match<binds> // %()), cwd => $cwd, client_tty => $ctty,
-        timeout_ms => $timeout,
+        direct => $direct, timeout_ms => $timeout,
     ));
     my Bool $sent = False;
     for 1..2 -> $attempt {

@@ -8,14 +8,14 @@
 > **2026-12-18 实验更新**：V1/V2/V3 判定实验已完成，见 [`PRECOMP-EXPERIMENTS-2026-12-18.md`](PRECOMP-EXPERIMENTS-2026-12-18.md)。
 > 结论要点：`.precomp` 不可直接跨路径重定位（含绝对路径；需上游相对化或统一路径）；同路径产物字节级确定；用户态 POSIX fork+EVAL 连续 6–11 轮间歇挂死（naive zygote 不可直接产品化）。
 >
-> **实施状态（2026-12-18，Precache 0.19.0；Prof 0.7.0；Reku 1.21.0）**（2026-12-18 契约适配：Precache CLI `--json` + metrics 事件统一 `schema_version`/`tool`/`ok`，新增 `precache-doctor --json` 与独立 `precache status --json`（`precache-status-1`）；见各项目 Changes）
+> **实施状态（2026-12-21，Precache 0.20.0；Prof 0.7.0；Reku 1.21.0）**（2026-12-18 契约适配：Precache CLI `--json` + metrics 事件统一 `schema_version`/`tool`/`ok`，新增 `precache-doctor --json` 与独立 `precache status --json`（`precache-status-1`）；2026-12-21 `precache-suggest` 的 `profiles_draft` 自动生成可执行 profile 绑定与项目本地 adapter 源，`precache exec` 全链路透传 `direct`；见各项目 Changes）
 >
 > - ✅ **P2 最小版已落地**：`Precache::XRay` + `bin/precache-xray`（v0.11.0；`--module-log/--startup-json/--compile-profile/--prof/--json`，schema `precache-xray-1`，`t/14-xray.rakutest` 35 断言）。已与 Prof 联动：`precache-xray --startup-json=<prof startup --json>` / `--compile-profile` 经 Prof CLI 转换，消费 `prof-json-1`。
 > - ✅ **P3 基础 + 增强已落地**：`Precache::Warm` + `bin/precache-warm`（依赖扫描/反向闭包/拓扑计划/串行预热/状态，失败不推进 hash，`t/15-warm.rakutest` 49 断言，v0.12.0）；daemon 集成（`PRECACHE_WARM_ROOT` + `PRECACHE_WARM_INTERVAL_S` 后台触发、不阻塞主循环、`status.warm`、`doctor warm:`，`t/16-daemon-warm.rakutest` 24 断言，v0.13.0）；worker 蓝绿联动（预热 `done>0` 触发 `start-rotation()`、`refresh_count`/`last_refresh_at`）、文件指纹轮询（`file-stamp`/`stamp-diff`，无变化不 spawn）、`watch-warm`（去抖/`--max-ticks`/`--debounce`）、Reku 依赖图优先（`reku deps --json`，`deps_source`，回退内部 use/require，`t/17-worker-warm.rakutest` 28 断言，v0.14.0）。
 > - ◐ **P2 待补齐**：`precache bench --assert` CI 门禁、`precache explain`/`doctor --precomp` 的可执行归因整合、两次运行 diff 视图、JSON 路径脱敏 `--redact`、10 类失效场景 fixture/准确率验收（当前为独立 `precache-xray` CLI）。
 > - ◐ **P3 待补齐**：真 OS 文件监听（ReadDirectoryChangesW / inotify，当前为 mtime/size 轮询）、更多事件源（git HEAD/分支、lockfile/依赖变化、RakuPM install/upgrade、Rakudo/Moar 版本变化）、去抖可配（3–5s）、任务合并/取消/优先级/低 CPU 限制、并行预热、队列/进行中/ETA 可观测性。
 > - ⬜ **P1 未完成且受阻**：V1/V2 已完成（不可跨路径直接重定位；同路径字节确定）；下一步待办：**复核 RakuPM `generate-bundle` 从临时目录 rename 到最终路径后 precomp 是否真正命中**（实验报告 §1.3-3）；中期走 Rakudo precomp 相对化 RFC/补丁，或先做“统一安装路径”的受限远端/本地 CAS；锁文件 `precomp_bundles`、签名/信任链/smoke test、CI 平台矩阵、Top N/LRU/GC 均未开始。
-> - ◐ **P4 大部分完成（v0.17.0 / Reku 1.19.0）**：`Precache::Suggest` + `precache-suggest`（多入口 shared/union、重模块诊断、META6 草稿、eval/version/script-run/subcommand 模板，`t/18` 94 断言）；**argv/分支细化**：Reku Reach 区分 eager（顶层 `use`/相位 require）与 lazy（routine/block 内 `require`），输出 `eager_reachable_modules`/`lazy_reachable_modules`/`lazy_requires`（含 routine），`profile-suggest` preload 改用 eager 闭包，Precache 透传 lazy 边界与 warning；实测 Rakuish preload 99→eager 1/lazy 98，raku-pm 43→eager 15/lazy 28；**延迟加载 codemod**：Reku 新增 `reku lazy`（保守 auto + review，子进程 Parse 验证；`t/29` 76 断言含写后 stdout/stderr/exit 与直跑一致）。**剩余**：`raku-pm precomp plan` 深度消费建议、一键写 META6（含 adapter/handler）、Precache 侧自动化差分基准/耗时对比、复杂导出的延迟加载手工迁移模板。
+> - ◐ **P4 大部分完成（v0.20.0 / Reku 1.19.0）**：`Precache::Suggest` + `precache-suggest`（多入口 shared/union、重模块诊断、META6 草稿、eval/version/script-run/subcommand 模板，`t/18` 94 断言）；**argv/分支细化**：Reku Reach 区分 eager（顶层 `use`/相位 require）与 lazy（routine/block 内 `require`），输出 `eager_reachable_modules`/`lazy_reachable_modules`/`lazy_requires`（含 routine），`profile-suggest` preload 改用 eager 闭包，Precache 透传 lazy 边界与 warning；实测 Rakuish preload 99→eager 1/lazy 98，raku-pm 43→eager 15/lazy 28；**延迟加载 codemod**：Reku 新增 `reku lazy`（保守 auto + review，子进程 Parse 验证；`t/29` 76 断言含写后 stdout/stderr/exit 与直跑一致）；**可执行 profile 绑定（v0.20.0）**：`profiles_draft` 自动生成 `bindings`/`profiles` + 项目本地 adapter 源（`exec-profile` 按 `req<direct>` 执行入口并返回结构化 out/err/exit），`meta6_draft` 自动带 `provides`/`profiles`，`precache exec` 全链路透传 `direct`，`t/21` 33 断言含真实 daemon e2e。**剩余**：`raku-pm precomp plan` 深度消费建议、真正一键写入 META6/文件、Precache 侧自动化差分基准/耗时对比、复杂导出的延迟加载手工迁移模板。
 > - ⛔ **P5 已判定止损**：V3 完成——单纯 fork+exit 50/50 通过，但 fork 后子进程 EVAL 连续 6–11 轮间歇挂死；naive 用户态 zygote 不产品化。仅保留上游研究项：MoarVM atfork/线程静默支持，或 heap/startup snapshot RFC + 原型（Windows 只能等后者）。
 > - ⬜ **P6 未开始**：原生薄 shim（Rust/Go/C 小客户端：runtime.json → loopback TCP 帧转发/降级 exec，启动+握手 <20ms）、签名/多平台构建分发、Raku shim 保留回退。
 
@@ -40,7 +40,7 @@ Precache  → 校验/消费 manifest → 常驻 daemon/worker（shared/recycled/
 | P1 | 预编译制品分发层（Raku Wheel / 远端 Precomp Cache） | ⬜ 未完成且受阻：V1/V2 已判定（跨路径不可直接重定位、同路径字节确定）；待复核 RakuPM `generate-bundle` 最终路径命中，并走上游相对化 RFC 或受限同路径缓存 | 把本机缓存变成可跨机分发、可复现、可验证的制品供应链 | `.precomp` 可重定位性；产物确定性；签名信任链 |
 | P2 | 预编译 X-Ray（可解释性 + CI 门禁） | ◐ 最小版已落地：`Precache::XRay` + `precache-xray`（v0.11.0，t/14，已消费 Prof `startup --json`/compile profile）；待补 `bench --assert`、explain/doctor 整合、diff、脱敏 | 低投入、高信任，反哺其他方向 | 失效原因数据来源（日志/元数据）是否够用 |
 | P3 | 事件驱动的预测性预编译调度 | ◐ 基础+增强已落地：`Precache::Warm`/`precache-warm`/daemon 轮询/worker 蓝绿联动/文件指纹/`watch-warm`/Reku deps 优先（v0.12.0–0.14.0，t/15–t/17）；待补真 OS 文件监听、更多事件源、并行/合并/取消/优先级、队列与 ETA | 让 152s 全量重建不再被用户撞上 | 文件监听/依赖图/取消语义 |
-| P4 | Reku × Precache 自动 profile 与自动减重 | ◐ 大部分完成：Reku `reach --profile-suggest` + eager/lazy 闭包 + `reku lazy` codemod（1.19.0）+ Precache `precache-suggest`（v0.17.0，多入口/重模块/META6 草稿/4 模板/lazy 边界）；实测 Rakuish preload 99→1、raku-pm 43→15；剩余：一键写 META6、Precache 自动差分基准、`raku-pm precomp plan` 消费 | 降低单次冷启动固定成本，惠及非 daemon 场景 | Reku reach/依赖图对新入口的覆盖度 |
+| P4 | Reku × Precache 自动 profile 与自动减重 | ◐ 大部分完成：Reku `reach --profile-suggest` + eager/lazy 闭包 + `reku lazy` codemod（1.19.0）+ Precache `precache-suggest`（v0.20.0，多入口/重模块/META6 草稿/4 模板/lazy 边界/自动生成可执行 profile 绑定与 adapter 源）；实测 Rakuish preload 99→1、raku-pm 43→15；剩余：真正一键写 META6/文件、Precache 自动差分基准、`raku-pm precomp plan` 消费 | 降低单次冷启动固定成本，惠及非 daemon 场景 | Reku reach/依赖图对新入口的覆盖度 |
 | P5 | Zygote / 进程镜像（POSIX fork 池，远期 MoarVM heap snapshot） | ⛔ 止损：V3 完成，单纯 fork 安全，但 fork 后子进程 EVAL 连续 6–11 轮挂死，naive 用户态 zygote 不产品化；仅保留上游 atfork / heap snapshot 研究 | 让新进程也跳过反序列化，打破 1.5s 地板 | MoarVM 加载后 fork 的安全性；Windows 边界 |
 | P6 | 原生薄 shim（<20ms 客户端） | ⬜ 未开始 | 打通 G1 最后一公里，让 Precache 有资格默认开启 | 跨平台原生客户端维护成本 |
 
@@ -250,6 +250,12 @@ Precache 现在是“本机缓存 + 本机快照”；RakuPM 已经为每个包�
   - `heavy_modules` 增加 `eager`/`eager_in`；`profiles_draft` 增加 `subcommand` argv 分支模板（共 4 个）；lazy warning；
   - 多入口 shared/union、META6 草稿（`write_ready` 仅 confidence=certain）、Reku 缺失/失败透明降级保持；
   - 测试：`t/18-suggest.rakutest` 94 断言。
+- **Precache 侧（0.20.0）**：`profiles_draft` 自动生成可执行 profile 绑定：
+  - 按 META6 包名生成项目本地 adapter 模块（`<Pkg>::PrecacheAdapter`，`exec-profile` handler 通过 `req<direct>` 执行入口并返回结构化 out/err/exit）；
+  - `profiles_draft` 新增 `executable`/`adapter`（`module`/`handler`/`file`/`provides`/`source`）/`bindings`（4 模板）/`profiles`（可直接落入 `raku-pm.precache.profiles`）；
+  - `meta6_draft` 自动包含 adapter `provides` 与 `profiles`（仍不自动写文件；warning 提示落地 `adapter.source` 并合并 provides）；
+  - `precache exec`（shim → daemon → ProfileWorker）透传 `direct` 入口绝对路径，旧 adapter 忽略该字段保持兼容；
+  - 测试：新增 `t/21-suggest-bindings.rakutest`（33 断言，含 manifest 校验与真实 daemon `precache exec` e2e）。
 - **实验 6 复测**：见 [`PRECOMP-EXPERIMENTS-2026-12-18.md`](PRECOMP-EXPERIMENTS-2026-12-18.md) §5；Rakuish preload 99→eager 1/lazy 98，raku-pm 43→eager 15/lazy 28；confidence 仍为 `static-incomplete`，故只作建议草稿，不自动写 META6。
 
 ---

@@ -1,0 +1,201 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Suggest;
+use Precache::Manifest;
+use Precache::Paths;
+use Precache::Proto;
+
+# v0.20.0 —— P4：precache-suggest 的 profiles_draft 自动生成可执行 profile 绑定。
+# 覆盖：profiles_draft.bindings/profiles/adapter 源生成；meta6_draft provides+profiles；
+#       落地生成 adapter 后通过 manifest 校验并走 daemon profile-exec（req<direct>）e2e。
+
+my $tmp = $*TMPDIR.add("precache-suggest-bind-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root = $?FILE.IO.parent.parent;
+my $exe  = $*EXECUTABLE.Str;
+my $daemon-script = $root.add('bin').add('precache-daemon.raku').absolute.Str;
+my $shim = $root.add('bin').add('precache').absolute.Str;
+my $started-daemon;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+END {
+    try { $started-daemon.kill if $started-daemon.defined };
+    try { rm-tree($tmp) };
+    %*ENV<PRECACHE_HOME>:delete;
+    %*ENV<PRECACHE_DISABLE>:delete;
+}
+
+sub write-src(IO::Path $base, Str:D $rel, Str:D $code --> IO::Path) {
+    my $f = $base.add($rel);
+    my $cur = $base;
+    for $f.parent.relative($base).Str.subst('\\', '/', :g).split('/') -> $part {
+        next unless $part.chars && $part ne '.';
+        $cur = $cur.add($part);
+        $cur.mkdir unless $cur.d;
+    }
+    $f.spurt($code, :enc('utf8'));
+    $f;
+}
+
+# ---------- 夹具：项目 + 假 Reku（稳定输出 reku-profile-suggest-1） ----------
+my $proj = $tmp.add('proj');
+$proj.mkdir;
+write-src($proj, 'META6.json', q:to/JSON/);
+{
+  "name": "Demo",
+  "version": "0.1.0",
+  "provides": {
+    "Demo::Bar": "lib/Demo/Bar.rakumod"
+  },
+  "bin": [ "bin/app.raku" ]
+}
+JSON
+write-src($proj, 'lib/Demo/Bar.rakumod', q:to/RAKU/);
+unit module Demo::Bar;
+our sub val() is export { 7 }
+RAKU
+write-src($proj, 'bin/app.raku', q:to/RAKU/);
+use lib $?FILE.IO.parent.parent.add('lib').Str;
+use Demo::Bar;
+my Str $arg = @*ARGS.join('|');
+if $arg eq 'fail' {
+    note "APP-ERR";
+    exit 9;
+}
+say "APP:" ~ Demo::Bar::val() ~ ":" ~ $arg;
+RAKU
+my $fake-reku = $tmp.add('fake-reku.raku');
+$fake-reku.spurt(q:to/RAKU/, :enc('utf8'));
+use JSON::Fast;
+say to-json(%(
+    schema => 'reku-profile-suggest-1', ok => True, confidence => 'certain',
+    preload => ['Demo::Bar'], eager_reachable_modules => ['Demo::Bar'],
+    lazy_reachable_modules => [], lazy_requires => [],
+    reachable_modules => ['Demo::Bar'], unreachable_modules => [],
+    compile_time_effects => [], unresolved => [], heavy_modules => [],
+    module_summary => %( total => 1 ),
+));
+RAKU
+
+my %r = suggest-profile(:root($proj.Str), :entries(('bin/app.raku',)), :reku($fake-reku.Str));
+ok %r<ok>, 'suggest ok';
+my %pd = %(%r<profiles_draft>);
+ok %pd<executable>, 'profiles_draft.executable=true';
+is @(%pd<bindings>).elems, 4, 'bindings 自动生成 4 个可执行绑定';
+is %pd<bindings>[0]<name>, 'eval', 'binding[0]=eval';
+ok @(%pd<bindings>).map({ ($_<executable> // False) }).all, '所有 binding executable=true';
+my Str $amod = %pd<adapter><module>;
+is $amod, 'Demo::PrecacheAdapter', 'adapter 模块由包名生成';
+is %pd<adapter><handler>, 'exec-profile', 'adapter handler=exec-profile';
+is %pd<adapter><file>, 'lib/Demo/PrecacheAdapter.rakumod', 'adapter 源文件路径';
+ok %pd<adapter><source>.contains('unit module Demo::PrecacheAdapter'), 'adapter source 含模块声明';
+ok %pd<adapter><source>.contains('req<direct>'), 'adapter source 使用 req<direct>';
+ok %pd<profiles> ~~ Hash && %pd<profiles>.keys.elems == 4, 'profiles 含 4 个可执行 profile';
+is %pd<profiles><eval><adapter><module>, $amod, 'profile eval 绑定生成的 adapter';
+is %pd<profiles><eval><protocol>, 1, 'profile eval protocol=1';
+is %pd<profiles><eval><match><argv>[0], '-e', 'profile eval match.argv 保留模板';
+ok %pd<profiles><eval><preload> ~~ Positional
+   && @(%pd<profiles><eval><preload>).List.join(',') eq 'Demo::Bar', 'profile eval preload=shared';
+my %md = %(%r<meta6_draft>);
+is %md<provides>{$amod}, %pd<adapter><file>, 'meta6_draft.provides 自动含 adapter';
+is %(%md<raku-pm><precache><profiles>).keys.elems, 4, 'meta6_draft raku-pm.precache.profiles=4';
+ok @(%r<warnings>).grep({ .contains('profiles_draft.profiles') }).elems >= 1,
+   'warning 说明已生成可执行绑定但需落地文件';
+
+# ---------- 落地 adapter + manifest 并校验 ----------
+my $prefix = $tmp.add('prefix');
+my $target = $prefix.add('tgt');
+$target.add('site').mkdir(:parents);
+my $plat = current-platform();
+my $bundle = $prefix.add('precomp').add($plat<tag>)
+    .add('Demo-0.1.0-' ~ ('a' x 8));
+$bundle.add('precomp/lib/Demo').mkdir(:parents);
+$bundle.add('precomp/lib/Demo/PrecacheAdapter.rakumod').spurt(%pd<adapter><source>, :enc('utf8'));
+$bundle.add('precomp/lib/Demo/Bar.rakumod').spurt($proj.add('lib/Demo/Bar.rakumod').slurp(:enc('utf8')), :enc('utf8'));
+my %m = %(
+    schema => 1, package => 'Demo', version => '0.1.0', auth => 'demo:test',
+    platform => $plat.clone,
+    install_root => $target.add('site').absolute.Str,
+    source_digest => 'sha1:' ~ ('b' x 40), deps_digest => 'sha1:' ~ ('c' x 40),
+    entry => 'lib/Demo/Bar.rakumod', mode => 'eval', preload => ['Demo::Bar'],
+    isolation => 'auto',
+    provides => %(
+        'Demo::Bar' => %( source => 'lib/Demo/Bar.rakumod', precomp => 'precomp/lib/Demo/Bar.rakumod' ),
+        'Demo::PrecacheAdapter' => %( source => 'lib/Demo/PrecacheAdapter.rakumod',
+                                      precomp => 'precomp/lib/Demo/PrecacheAdapter.rakumod' ),
+    ),
+    bins => [], precomp_include => 'precomp/lib', precomp_ok => True,
+    created_at => '2026-12-21T00:00:00Z',
+    profiles => %(%pd<profiles>),
+);
+%m<bundle_id> = bundle-id(%m);
+my $mf = $bundle.add('manifest.json');
+$mf.spurt(to-json(%m, :sorted-keys), :enc('utf8'));
+my %v = validate-manifest-file($mf);
+ok %v<ok>, '生成的 profiles + adapter 通过 manifest 校验';
+is %v<profiles>.keys.sort.join(','), 'eval,script-run,subcommand,version', 'manifest 保留 4 个 profile';
+
+# ---------- e2e：precache exec → daemon profile-exec → 生成 adapter → direct 入口 ----------
+my $home = $tmp.add('home');
+$home.mkdir;
+%*ENV<PRECACHE_HOME> = $home.Str;
+runtime-file.unlink if runtime-file.e;
+preload-file.unlink if preload-file.e;
+metrics-file.unlink if metrics-file.e;
+my $daemon = Proc::Async.new($exe, $daemon-script);
+$started-daemon = $daemon;
+my $ddone = $daemon.start;
+my $t0 = now;
+until runtime-file.e || (now - $t0) > 25 { sleep 0.2 }
+ok runtime-file.e, 'daemon 写出 runtime.json';
+
+sub shim-run(*@args --> Hash) {
+    my $p = Proc::Async.new($exe, $shim, |@args);
+    my @o; my @e;
+    $p.stdout.tap(-> $c { @o.push($c) });
+    $p.stderr.tap(-> $c { @e.push($c) });
+    my $st = $p.start;
+    my $res = try { await $st };
+    my $code = ($res.defined && $res ~~ Proc) ?? $res.exitcode !! -1;
+    %( code => $code, out => @o.join, err => @e.join );
+}
+
+my Str $app = $proj.add('bin/app.raku').absolute.Str;
+{
+    my %x = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $app, '--', '--version');
+    is %x<code>, 0, '命中 version profile exit 0';
+    is %x<out>, "APP:7:--version\n", 'version profile 通过 direct 执行入口并返回 stdout';
+    nok %x<err>.contains('APP-ERR'), '成功路径无 stderr';
+    my %y = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $app, '--', '-e', '1+1');
+    is %y<code>, 0, '命中 eval profile exit 0';
+    is %y<out>, "APP:7:-e|1+1\n", 'eval profile 原样转发 argv 给 direct';
+    my %z = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $app, '--', 'fail');
+    is %z<code>, 9, '生成的 adapter 透传 direct 的非零 exit';
+    is %z<err>, "APP-ERR\n", '生成的 adapter 透传 direct 的 stderr';
+}
+{
+    my $info = from-json(runtime-file.slurp);
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    LEAVE { try $sock.close }
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status', id => 1 )));
+    my $st = $rd.next-frame;
+    ok $st.defined && $st<op> eq 'status', 'daemon status 返回';
+    ok ($st<profile_workers> // 0) >= 1, 'profile worker 已创建（走 profile 路径）';
+    my %b = @($st<bundles>).first({ ($_<bundle_id> // '') eq %m<bundle_id> });
+    ok %b.elems > 0 && (%b<hits> // 0) >= 3, 'bundle hits 记录 profile 命中';
+}
+{
+    my %x = shim-run('exec', '--manifest', $mf.absolute.Str, '--direct', $app, '--');
+    is %x<code>, 0, '无 argv 匹配 → 直跑 exit 0';
+    is %x<out>, "APP:7:\n", '无匹配时直跑收到空 argv';
+}
+
+$daemon.kill;
+sleep 0.4;
+done-testing;
