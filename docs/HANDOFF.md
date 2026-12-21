@@ -4,6 +4,12 @@
 
 ## v0.20.0 / profiles_draft 自动生成可执行 profile 绑定（2026-12-21）
 
+- **已发版 zef（2026-12-21）**：`raku-pm check` ✓ → `publish --remote --dry` 预检 →
+  `publish Precache --remote` 成功（服务端 success true）；`42.zef.pm` 索引可见
+  `Precache:ver<0.20.0>:auth<zef:skyter10086>`（公开索引 360.zef.pm 照例滞后重建，以 42 为准）。
+  注意：0.9.0–0.19.x 此前未发 zef（生态 42 上另有 0.10.1/0.10.2 两版，为之前会话零星发的）；
+  本次直接发最新 0.20.0，中间版本不补发。
+
 - `Precache::Suggest`：`profiles_draft` 由模板升级为可执行绑定：生成项目本地 adapter 模块源码
   （`<Pkg>::PrecacheAdapter`，handler `exec-profile` 按 `req<direct>` 执行入口脚本并返回结构化
   `out/err/exit`，缺失/失败回退 direct），输出 `executable`/`adapter`/`bindings`/`profiles`；
