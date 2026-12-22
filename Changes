@@ -1,5 +1,14 @@
 # Changes
 
+## 0.21.0 - 2026-12-22
+
+- **P3 余项：真 OS 文件监听 + 更多事件源**
+  - **`Precache::Watch`**：统一 `watch-start`/`watch-next`/`watch-drain`/`watch-stop`/`watch-once` API；Windows `ReadDirectoryChangesW`（`FILE_FLAG_OVERLAPPED` + `OVERLAPPED` 事件 + `WaitForSingleObject` 超时，解析 `FILE_NOTIFY_INFORMATION`）、Linux `inotify_init1` + `poll(2)` 递归 watch（`InotifyParser` 纯函数跨平台单测）、任意平台 `poll` 兜底；原生后端不可用自动回退 poll 并记录 `fallback_reason`；忽略 `.precomp`/`.git` 等目录；`t/25-watch.rakutest` 38 断言
+  - **`Precache::Events`**：更多预热事件源指纹（只读、缺失即空、失败透明降级）——git `.git/HEAD` 符号引用解析（loose refs / `packed-refs`）、`.git/index`、loose refs、`packed-refs`；锁文件/清单 `raku-pm.lock`/`META6.lock`/`precomp-manifest.json`/`precache.json`/`raku-pm-manifest.json`；RakuPM 状态目录（默认 `~/.raku-pm`，`PRECACHE_RAKUPM_STATE` 可覆盖）install/upgrade 改写；Rakudo/Moar/VM 版本串；`event-stamps`/`event-diff` + reason 映射（`git_head_changed`/`git_loose_ref_changed`/`git_packed_refs_changed`/`lockfile_changed`/`rakupm_install_or_upgrade`/`runtime_version_changed` 等），schema `precache-events-1`
+  - **接入 Watch/Warm**：`Precache::Warm::source-stamp`/`source-diff` 合并模块文件指纹与事件源；`watch-warm` 默认消费事件源（`events=True`；事件增加 `event_changes`/`event_reasons`/`trigger`），lockfile/git/RakuPM 变化也会触发预热，runtime 版本变化以 `force-all` 语义全量重热；`run-warm` 新增 `force-all`；`watch-once` 新增 `events=True` 返回 `event_diff`（事件源变化也会使 `timed_out=false`）；daemon 预热轮询改用 `source-stamp`/`source-diff`（Rakudo/Moar 版本变化时透传 `--force-all`）
+  - CLI：`precache-warm --watch` 新增 `--events`/`--no-events`、`--rakupm-home=DIR`；META6 `provides` 补齐 `Precache::Events` 与 `Precache::Watch*`
+  - 测试：新增 `t/26-events.rakutest`（51 断言：事件源指纹/diff + Warm/Watch 接入），`t/25-watch.rakutest` 38 断言
+
 ## 0.20.0 - 2026-12-21
 
 - **P4：`precache-suggest` 的 `profiles_draft` 自动生成可执行 profile 绑定**

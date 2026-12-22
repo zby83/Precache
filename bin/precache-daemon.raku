@@ -779,10 +779,13 @@ loop {
     if $warm-root.chars && $warm-interval > 0 && !$warm-running
        && (time - $last-warm-at) >= $warm-interval {
         $last-warm-at = time;
-        my $cur-stamp = try { Precache::Warm::file-stamp($warm-root) };
+        my $cur-stamp = try { Precache::Warm::source-stamp($warm-root) };
         my Bool $need-run = True;
+        my Bool $force-all = False;
         if $cur-stamp.defined && $warm-last-stamp.defined {
-            $need-run = Precache::Warm::stamp-diff($warm-last-stamp, $cur-stamp).elems > 0;
+            my %sd = try { Precache::Warm::source-diff($warm-last-stamp, $cur-stamp) } // %( changed => True );
+            $need-run = %sd<changed> ?? True !! False;
+            $force-all = @(%sd<event_reasons> // ()).grep({ $_ eq 'runtime_version_changed' }).elems > 0;
         }
         if $need-run {
             $warm-last-stamp = $cur-stamp if $cur-stamp.defined;
@@ -791,11 +794,14 @@ loop {
             my Str $wstate = $warm-state-file;
             my Str $wscript = $warm-script;
             my Str $raku-bin = $raku;
+            my Bool $force = $force-all;
             start {
                 my %res;
                 try {
-                    my $proc = run $raku-bin, $wscript, "--root=$wroot", '--once',
-                        "--state-file=$wstate", '--json', :out, :err;
+                    my @cmd = ($raku-bin, $wscript, "--root=$wroot", '--once',
+                        "--state-file=$wstate", '--json');
+                    @cmd.push('--force-all') if $force;
+                    my $proc = run @cmd.flat.List, :out, :err;
                     my Str $out-str = $proc.out.slurp(:close);
                     my Str $err-str = $proc.err.slurp(:close);
                     my $j = try { from-json($out-str) };

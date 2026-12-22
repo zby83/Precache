@@ -28,6 +28,7 @@
     "Precache::Bench": "lib/Precache/Bench.rakumod",
     "Precache::Contract": "lib/Precache/Contract.rakumod",
     "Precache::Doctor": "lib/Precache/Doctor.rakumod",
+    "Precache::Events": "lib/Precache/Events.rakumod",
     "Precache::Explain": "lib/Precache/Explain.rakumod",
     "Precache::Isolation": "lib/Precache/Isolation.rakumod",
     "Precache::Manifest": "lib/Precache/Manifest.rakumod",
@@ -42,6 +43,10 @@
     "Precache::Preload": "lib/Precache/Preload.rakumod",
     "Precache::ProfileWorker": "lib/Precache/ProfileWorker.rakumod",
     "Precache::XRay": "lib/Precache/XRay.rakumod",
-    "Precache::Warm": "lib/Precache/Warm.rakumod"
+    "Precache::Warm": "lib/Precache/Warm.rakumod",
+    "Precache::Watch": "lib/Precache/Watch.rakumod",
+    "Precache::Watch::Inotify": "lib/Precache/Watch/Inotify.rakumod",
+    "Precache::Watch::InotifyParser": "lib/Precache/Watch/InotifyParser.rakumod",
+    "Precache::Watch::Windows": "lib/Precache/Watch/Windows.rakumod"
   }
 }

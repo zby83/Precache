@@ -12,6 +12,7 @@
 unit module Precache::Watch;
 use Precache::Watch::Windows;
 use Precache::Watch::Inotify;
+use Precache::Events;
 
 our sub platform-backend(--> Str:D) is export {
     return 'windows' if $*DISTRO.is-win;
@@ -201,23 +202,39 @@ our sub watch-stop(%h --> Nil) is export {
 }
 
 #| 一次性监听：在 timeout-ms 内等待第一批变更后自动停止。
+#| events=True 时同时在监听窗口前后比对 Precache::Events 事件源（git/lockfile/RakuPM/runtime），
+#| 事件源变化也会写入 event_diff 并使 timed_out=false（文件监听可能忽略 .git/lockfile 等路径）。
 our sub watch-once(
     Str:D :$root = '.',
     Int:D :$timeout-ms = 5000,
     Int:D :$debounce-ms = 150,
     Str:D :$backend = 'auto',
     :@ignore,
+    Bool :$events = False,
+    Str:D :$rakupm-home = '',
     --> Hash:D
 ) is export {
     my %h = watch-start(:$root, :$backend, :$debounce-ms, :@ignore);
+    my Str $root-abs-str = %h<root>;
+    my %ev0 = ();
+    if $events {
+        try { %ev0 = event-stamps(root => $root-abs-str, :$rakupm-home) };
+    }
     my List $changes = ().List;
     my Str $err = '';
     try { $changes = watch-next(%h, :$timeout-ms); }
     if $! { $err = $!.message.Str }
+    my %ed = %();
+    if $events {
+        my %ev1 = ();
+        try { %ev1 = event-stamps(root => $root-abs-str, :$rakupm-home) };
+        %ed = event-diff(%ev0, %ev1);
+    }
     my Str $be = %h<backend>;
     my Str $fb = %h<fallback_reason>;
     my Str $root-abs = %h<root>;
     watch-stop(%h);
+    my Int $event-count = (%ed<count> // 0).Int;
     %(
         schema          => 'precache-watch-1',
         kind            => 'watch-once',
@@ -226,8 +243,10 @@ our sub watch-once(
         backend         => $be,
         requested       => $backend,
         debounce_ms     => $debounce-ms,
-        timed_out       => $changes.elems == 0,
+        timed_out       => ($changes.elems == 0 && $event-count == 0),
         changes         => $changes.List,
+        events_enabled  => $events,
+        event_diff      => %ed,
         fallback_reason => $fb,
         error           => $err,
     );

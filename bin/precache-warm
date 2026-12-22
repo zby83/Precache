@@ -27,6 +27,10 @@ sub usage(--> Nil) {
       --interval=N     轮询间隔秒（默认 2）
       --debounce=N     文件变化去抖秒数（默认 1，watch）
       --max-ticks=N    最多轮询 N 次后退出（默认 0 = 不限制；测试/有限轮询用）
+      --events         监听额外事件源：git HEAD/loose/packed、lockfile、RakuPM install/upgrade、Rakudo/Moar 版本（默认开）
+      --no-events      关闭额外事件源（仅轮询模块文件 mtime/size）
+      --rakupm-home=DIR  RakuPM 状态目录（默认 ~/.raku-pm；测试/隔离用）
+      --force-all      强制把全部模块视为变更（如 Rakudo/Moar 版本升级后全量重热）
       --json           机器可读 JSON（schema=precache-warm-1）
     HELP
 }
@@ -42,6 +46,9 @@ my Int $interval = 2;
 my Int $debounce = 1;
 my Int $max-ticks = 0;
 my Int $timeout = 120;
+my Bool $events = True;
+my Bool $force-all = False;
+my Str $rakupm-home = '';
 
 for @*ARGS -> $a {
     given $a {
@@ -50,9 +57,13 @@ for @*ARGS -> $a {
         when '--watch' { $watch = True }
         when '--dry-run' { $dry-run = True }
         when '--status' { $status = True }
+        when '--events' { $events = True }
+        when '--no-events' { $events = False }
+        when '--force-all' { $force-all = True }
         when '--help' | '-h' { usage(); exit 0 }
         when /^ '--root=' (.+) $/ { $root = ~$0 }
         when /^ '--state-file=' (.+) $/ { $state-file = ~$0 }
+        when /^ '--rakupm-home=' (.+) $/ { $rakupm-home = ~$0 }
         when /^ '--interval=' (\d+) $/ { $interval = max(1, +$0) }
         when /^ '--debounce=' (\d+) $/ { $debounce = +$0 }
         when /^ '--max-ticks=' (\d+) $/ { $max-ticks = max(0, +$0) }
@@ -104,7 +115,7 @@ unless $once || $watch {
 
 my Int $code = 0;
 if $once {
-    my $res = try { Precache::Warm::run-warm(:$root, :$state-file, :$dry-run, :$timeout) };
+    my $res = try { Precache::Warm::run-warm(:$root, :$state-file, :$dry-run, :$timeout, :$force-all) };
     my $err = $!;
     fail("warm 失败：{$err.message}") if $err.defined;
     if $as-json {
@@ -140,7 +151,8 @@ elsif $watch {
     my $res = try {
         Precache::Warm::watch-warm(
             :$root, :state-file($state-file), :$interval, :$debounce,
-            :max-ticks($max-ticks), :dry-run($dry-run), :$timeout, :$on-event
+            :max-ticks($max-ticks), :dry-run($dry-run), :$timeout, :$on-event,
+            :$events, :$rakupm-home
         );
     };
     my $err = $!;

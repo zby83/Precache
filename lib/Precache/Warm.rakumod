@@ -13,6 +13,8 @@ unit module Precache::Warm;
 use JSON::Fast;
 use nqp;
 use Precache::Paths;
+use Precache::Events;
+use Precache::Watch;
 
 my @PRAGMAS = <
     v6 v6.c v6.d v6.e lib experimental nqp strict warnings fatal variables
@@ -193,11 +195,12 @@ sub save-state(Str:D $path, Hash:D $state --> Nil) {
     $io.spurt(to-json($state, :sorted-keys), :enc('utf8'));
 }
 
-#| 计算变更模块（首次/root 变化 → 全部模块）。
-sub changed-modules(%graph, %prev --> List:D) {
+#| 计算变更模块（首次/root 变化/force-all → 全部模块）。
+sub changed-modules(%graph, %prev, Bool :$force-all = False --> List:D) {
     my %modules = %(%graph<modules>);
     return %modules.keys.sort.List
-      if (%prev<root> // '') ne (%graph<root> // '')
+      if $force-all
+      || (%prev<root> // '') ne (%graph<root> // '')
       || !(%prev<files>:exists)
       || !(%prev<files> ~~ Hash)
       || !(%prev<files>).elems;
@@ -239,13 +242,14 @@ our sub run-warm(
     Str:D :$state-file = '',
     Bool :$dry-run = False,
     Int :$timeout = 120,
+    Bool :$force-all = False,
     --> Hash:D
 ) is export {
     my Str $sf = $state-file.chars ?? $state-file !! default-state-file.Str;
     my %prev = load-state($sf);
     my %graph = scan-project($root);
     my %modules = %(%graph<modules>);
-    my @changed = changed-modules(%graph, %prev);
+    my @changed = changed-modules(%graph, %prev, :$force-all);
     my @affected = affected-closure(%graph, @changed);
 
     my @results;
@@ -387,7 +391,43 @@ our sub stamp-diff(%a, %b --> List:D) is export {
     @changed.unique.sort.List;
 }
 
+#| 合并指纹：模块文件（mtime+size）+ 外部事件源（git/lockfile/RakuPM/runtime）。
+our sub source-stamp(
+    Str:D :$root = '.',
+    Str:D :$runtime-version = '',
+    Str:D :$rakupm-home = '',
+    Bool :$events = True,
+    --> Hash:D
+) is export {
+    my %stamp = file-stamp($root);
+    my %ev = $events
+        ?? event-stamps(:$root, :$runtime-version, :$rakupm-home)
+        !! %( schema => 'precache-events-1', sources => %() );
+    %stamp<events> = %ev<sources> // %();
+    %stamp<events_schema> = %ev<schema> // 'precache-events-1';
+    %stamp;
+}
+
+#| 比较两个 source-stamp：模块变化 + 外部事件源变化（reason/source/before/after）。
+our sub source-diff(%a, %b --> Hash:D) is export {
+    my @modules = stamp-diff(%a, %b);
+    my %ev-a = %( schema => 'precache-events-1', sources => %(%a<events> // %()) );
+    my %ev-b = %( schema => 'precache-events-1', sources => %(%b<events> // %()) );
+    my %ed = event-diff(%ev-a, %ev-b);
+    my @event-changes = @(%ed<changed> // ());
+    my @event-reasons = @(%ed<reasons> // ());
+    %(
+        modules       => @modules.List,
+        event_changes => @event-changes.List,
+        event_reasons => @event-reasons.List,
+        event_count   => %ed<count>.Int,
+        changed       => (@modules.elems > 0 || %ed<count>.Int > 0),
+    );
+}
+
 #| 文件轮询循环（去抖 + 变化才触发 run-warm；max-ticks>0 用于测试/有限轮询）。
+#| events=True 时同时消费 Precache::Events 的外部事件源（git/lockfile/RakuPM/runtime）；
+#| runtime 版本变化会 force-all 重热全部模块。
 our sub watch-warm(
     Str:D :$root = '.',
     Str:D :$state-file = '',
@@ -396,6 +436,9 @@ our sub watch-warm(
     Int :$max-ticks = 0,
     Bool :$dry-run = False,
     Int :$timeout = 120,
+    Bool :$events = True,
+    Str:D :$runtime-version = '',
+    Str:D :$rakupm-home = '',
     Callable :$on-event,
     --> Hash:D
 ) is export {
@@ -405,19 +448,34 @@ our sub watch-warm(
     my @events;
     loop {
         $ticks++;
-        my %stamp = file-stamp($root);
-        my @diff = %prev-stamp.elems
-            ?? stamp-diff(%prev-stamp, %stamp)
-            !! %stamp<files>.keys.sort.List;
-        if @diff.elems {
+        my %stamp = source-stamp(:$root, :$runtime-version, :$rakupm-home, :$events);
+        my @diff;
+        my @event-changes;
+        my @event-reasons;
+        if %prev-stamp.elems {
+            my %sd = source-diff(%prev-stamp, %stamp);
+            @diff = @(%sd<modules>);
+            @event-changes = @(%sd<event_changes>);
+            @event-reasons = @(%sd<event_reasons>);
+        }
+        else {
+            @diff = %stamp<files>.keys.sort.List;
+        }
+        if @diff.elems || @event-changes.elems {
             sleep $debounce if $debounce > 0;   # 合并短时间内的连续编辑
-            my %stamp2 = file-stamp($root);
+            my %stamp2 = source-stamp(:$root, :$runtime-version, :$rakupm-home, :$events);
             %prev-stamp = %stamp2;
             my @changed = @diff;
-            my $res = run-warm(:$root, :$state-file, :$dry-run, :$timeout);
+            my Bool $force-all = @event-reasons.grep({ $_ eq 'runtime_version_changed' }).elems > 0;
+            my $res = run-warm(:$root, :$state-file, :$dry-run, :$timeout, :$force-all);
             $runs++;
+            my Str $trigger = (@changed.elems && @event-changes.elems)
+                ?? 'both' !! (@event-changes.elems ?? 'events' !! 'files');
             my %ev = %(
                 tick => $ticks, stamp_changed => @changed.List,
+                event_changes => @event-changes.List,
+                event_reasons => @event-reasons.List,
+                trigger => $trigger,
                 ok => $res<ok>, done => $res<done>, failed => $res<failed>,
                 changed => $res<changed>, affected => $res<affected>,
                 generation => $res<generation>,
@@ -437,6 +495,7 @@ our sub watch-warm(
         root   => $root,
         ticks  => $ticks,
         runs   => $runs,
+        events_enabled => $events,
         events => @events.List,
     );
 }

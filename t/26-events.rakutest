@@ -1,0 +1,185 @@
+use Test;
+use lib 'lib';
+use Precache::Events;
+use Precache::Warm;
+use Precache::Watch;
+
+# 0.21.0 —— P3 余项：更多事件源（git HEAD/loose/lockfile、RakuPM、Rakudo/Moar 版本）。
+
+my $dir = $*TMPDIR.add("precache-events-{$*PID}");
+($dir.add('proj')).mkdir;
+my $proj = $dir.add('proj').Str;
+my $rpm-home = $dir.add('raku-pm-home').Str;
+
+sub rm-all(IO::Path $d) {
+    for $d.dir -> $e { if $e.d { rm-all($e) } else { try $e.unlink } }
+    try $d.rmdir;
+}
+
+# ---- 无 git/无锁文件/无 RakuPM：降级为空，不抛错 ----
+my %s0 = event-stamps(root => $proj, runtime-version => 'raku=2026.11;moar=2026.11;vm=moar', rakupm-home => $rpm-home);
+is %s0<schema>, 'precache-events-1', 'schema';
+is %s0<sources><git.present>, '0', '无 .git → git.present=0';
+is %s0<sources><git.head>, '', '无 .git → head 空';
+is %s0<sources><rakupm.present>, '0', '无 RakuPM → present=0';
+is %s0<sources><runtime.version>, 'raku=2026.11;moar=2026.11;vm=moar', 'runtime 版本指纹';
+is %s0<sources>.keys.grep({ .starts-with('lock.') }).elems, 0, '无锁文件';
+my %d0 = event-diff(%s0, %s0);
+is %d0<schema>, 'precache-events-1', 'event-diff schema';
+is %d0<count>, 0, '相同指纹无变化';
+
+# ---- git：HEAD / loose ref / index / packed-refs ----
+my $git = $dir.add('proj/.git');
+$git.mkdir;
+($git.add('refs/heads')).mkdir;
+$git.add('HEAD').spurt("ref: refs/heads/master\n");
+$git.add('refs/heads/master').spurt("1111111111111111111111111111111111111111\n");
+$git.add('index').spurt("idx-v1");
+my %rt1 = %( root => $proj, runtime-version => 'rt-A', rakupm-home => $rpm-home );
+my %s1 = event-stamps(|%rt1);
+is %s1<sources><git.present>, '1', '有 .git';
+like %s1<sources><git.head>, /'ref:refs/heads/master@1111'/, 'HEAD 解析出符号引用与 sha';
+ok %s1<sources><git.index>.chars > 0, 'git.index 指纹';
+is event-diff(%s1, %s1)<count>, 0, '未变化 → 0';
+
+# loose ref 前进
+sleep 0.02;
+$git.add('refs/heads/master').spurt("2222222222222222222222222222222222222222\n");
+my %s2 = event-stamps(|%rt1);
+my %d2 = event-diff(%s1, %s2);
+ok %d2<count> >= 1, 'loose ref 变化被检测';
+ok %d2<changed>.grep({ .<source> eq 'git.head' }) > 0, 'git.head 变化';
+ok %d2<changed>.grep({ .<reason> eq 'git_head_changed' }) > 0, 'reason=git_head_changed';
+ok %d2<changed>.grep({ .<source> eq 'git.refs' }) > 0, 'git.refs 变化';
+ok %d2<reasons>.grep({ $_ eq 'git_loose_ref_changed' }) > 0, 'reason=git_loose_ref_changed';
+
+# index 变化
+sleep 0.02;
+$git.add('index').spurt("idx-v2-longer");
+my %s3 = event-stamps(|%rt1);
+my %d3 = event-diff(%s2, %s3);
+ok %d3<changed>.grep({ .<source> eq 'git.index' && .<reason> eq 'git_index_changed' }) > 0, 'git.index 变化 → git_index_changed';
+
+# 切换分支（HEAD 内容变化）→ packed-refs
+sleep 0.02;
+$git.add('HEAD').spurt("ref: refs/heads/feature\n");
+$git.add('packed-refs').spurt("# pack-refs with: peeled\n3333333333333333333333333333333333333333 refs/heads/feature\n");
+my %s4 = event-stamps(|%rt1);
+my %d4 = event-diff(%s3, %s4);
+ok %d4<changed>.grep({ .<source> eq 'git.head' && .<after>.contains('feature@3333') }) > 0, 'HEAD 切分支并从 packed-refs 解析 sha';
+ok %d4<changed>.grep({ .<source> eq 'git.packed' }) > 0, 'packed-refs 变化';
+ok %d4<changed>.grep({ .<reason> eq 'git_packed_refs_changed' }) > 0, 'reason=git_packed_refs_changed';
+
+# ---- 锁文件 / 清单 ----
+my %s5a = event-stamps(|%rt1);
+($dir.add('proj/raku-pm.lock')).spurt("lock v1");
+my %s5b = event-stamps(|%rt1);
+my %d5 = event-diff(%s5a, %s5b);
+ok %d5<changed>.grep({ .<source> eq 'lock.raku-pm.lock' && .<reason> eq 'lockfile_changed' }) > 0, 'raku-pm.lock 出现被检测';
+sleep 0.02;
+($dir.add('proj/raku-pm.lock')).spurt("lock v2 changed");
+($dir.add('proj/META6.lock')).spurt("meta6 lock");
+my %s5c = event-stamps(|%rt1);
+my %d5b = event-diff(%s5b, %s5c);
+is %d5b<reasons>.grep({ $_ eq 'lockfile_changed' }).elems, 1, 'reasons 去重后仅 lockfile_changed';
+ok %d5b<changed>.grep({ .<source> eq 'lock.raku-pm.lock' }) > 0, 'lock 内容变化';
+ok %d5b<changed>.grep({ .<source> eq 'lock.META6.lock' }) > 0, '新增 META6.lock';
+
+# ---- RakuPM install/upgrade 状态文件 ----
+my $rpm-dir = $rpm-home.IO;
+mkdir($rpm-dir) unless $rpm-dir.e;
+# rakupm-home 直接指向 RakuPM 状态目录（默认 ~/.raku-pm，测试用隔离目录）
+$rpm-dir.add('ledger.json').spurt('{"installed":[]}');
+my %s6a = event-stamps(|%rt1);
+ok %s6a<sources><rakupm.present> eq '1', 'RakuPM 状态存在';
+ok %s6a<sources>.keys.grep({ $_ eq 'rakupm.ledger.json' }).elems > 0, 'rakupm.ledger.json 指纹';
+sleep 0.02;
+$rpm-dir.add('ledger.json').spurt('{"installed":["Foo:ver<1.0>"]}');
+my %s6b = event-stamps(|%rt1);
+my %d6 = event-diff(%s6a, %s6b);
+ok %d6<changed>.grep({ .<source> eq 'rakupm.ledger.json' && .<reason> eq 'rakupm_install_or_upgrade' }) > 0, 'RakuPM install/upgrade → rakupm_install_or_upgrade';
+
+# ---- Rakudo/Moar 版本变化 ----
+my %s7a = event-stamps(root => $proj, runtime-version => 'raku=2026.11;moar=2026.11;vm=moar', rakupm-home => $rpm-home);
+my %s7b = event-stamps(root => $proj, runtime-version => 'raku=2026.09;moar=2026.09;vm=moar', rakupm-home => $rpm-home);
+my %d7 = event-diff(%s7a, %s7b);
+is %d7<count>, 1, '仅 runtime 变化';
+is %d7<changed>[0]<reason>, 'runtime_version_changed', 'reason=runtime_version_changed';
+
+# ---- 当前运行时版本串 ----
+my $cur = runtime-version();
+like $cur, /^ 'raku=' .+ ';moar=' .+ ';vm='/, 'runtime-version 格式';
+
+# ---- 合并多源变化 ----
+my %s8 = event-stamps(|%rt1);
+sleep 0.02;
+$git.add('index').spurt("idx-v3");
+($dir.add('proj/raku-pm.lock')).spurt("lock v3");
+my %s9 = event-stamps(|%rt1);
+my %d9 = event-diff(%s8, %s9);
+ok %d9<changed>.elems >= 2, '多源变化同时报告';
+ok %d9<reasons>.elems >= 2, '多个 reason';
+
+# ---- 接入 Warm：source-stamp / source-diff（模块文件 + 事件源） ----
+my $proj2 = $dir.add('proj2');
+($proj2.add('lib')).mkdir;
+$proj2.add('lib/Foo.rakumod').spurt(q:to/RAKU/, :enc('utf8'));
+unit module Foo;
+our sub v() is export { 1 }
+RAKU
+my %ss1 = source-stamp(root => $proj2.Str, runtime-version => 'rt-A', rakupm-home => $rpm-home);
+is %ss1<files>.keys.sort.join(','), 'Foo', 'source-stamp 含模块文件指纹';
+is %ss1<events><runtime.version>, 'rt-A', 'source-stamp 含事件源指纹';
+is %ss1<events_schema>, 'precache-events-1', 'source-stamp 附带 events schema';
+my %ss2 = source-stamp(root => $proj2.Str, runtime-version => 'rt-B', rakupm-home => $rpm-home);
+my %sd = source-diff(%ss1, %ss2);
+is %sd<modules>.elems, 0, 'source-diff 模块未变';
+ok %sd<event_reasons>.grep({ $_ eq 'runtime_version_changed' }).elems > 0, 'source-diff 报 runtime_version_changed';
+ok %sd<changed>, 'source-diff changed=true';
+
+# ---- 接入 Warm：watch-warm 由外部事件源（lockfile）触发 ----
+my Str $wstate = $dir.add('warm-state.json').Str;
+my @wevents;
+my $lock = $proj2.add('raku-pm.lock');
+start { sleep 0.35; $lock.spurt('lock-v1'); };
+my %wres = watch-warm(
+    root => $proj2.Str, state-file => $wstate,
+    interval => 1, debounce => 0, max-ticks => 2, timeout => 30,
+    dry-run => True, rakupm-home => $rpm-home,
+    on-event => -> %ev { @wevents.push(%ev) },
+);
+is %wres<ticks>, 2, 'watch-warm(events) ticks=2';
+is %wres<runs>, 2, 'lockfile 事件触发第二次预热';
+is %wres<events_enabled>, True, 'watch-warm events_enabled';
+ok @wevents.elems >= 2, 'on-event 收到 2 次事件';
+my %sev = @wevents.first(-> %e { (@(%e<event_reasons> // ())).grep({ $_ eq 'lockfile_changed' }).elems > 0 }) // %();
+ok %sev.defined, '事件记录 lockfile_changed reason';
+is %sev<trigger> // '', 'events', '仅外部事件源变化 → trigger=events';
+
+# ---- 接入 Watch：watch-once 同时消费事件源（.git 被文件监听忽略但事件源可见） ----
+my $p3 = $dir.add('proj3');
+$p3.mkdir;
+my $g3 = $p3.add('.git');
+$g3.mkdir;
+($g3.add('refs/heads')).mkdir;
+$g3.add('HEAD').spurt("ref: refs/heads/master\n");
+my $ref3 = $g3.add('refs/heads/master');
+$ref3.spurt("4444444444444444444444444444444444444444\n");
+start { sleep 0.3; $ref3.spurt("5555555555555555555555555555555555555555\n"); };
+my %wo = watch-once(
+    root => $p3.Str, timeout-ms => 900, debounce-ms => 100,
+    backend => 'poll', events => True, rakupm-home => $rpm-home,
+);
+is %wo<events_enabled>, True, 'watch-once events_enabled';
+ok %wo<event_diff><count> > 0, 'watch-once 事件源变化被报告';
+ok %wo<event_diff><reasons>.grep({ $_ eq 'git_head_changed' || $_ eq 'git_loose_ref_changed' }).elems > 0, 'reason=git_head/loose_ref_changed';
+is %wo<timed_out>, False, '事件源变化使 timed_out=false';
+my %wo0 = watch-once(
+    root => $p3.Str, timeout-ms => 200, debounce-ms => 50,
+    backend => 'poll', rakupm-home => $rpm-home,
+);
+is %wo0<events_enabled>, False, 'watch-once 默认不启用事件源';
+is %wo0<timed_out>, True, '无变化 timed_out=true';
+
+rm-all($dir);
+done-testing;
