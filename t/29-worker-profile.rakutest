@@ -1,0 +1,302 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Proto;
+use Precache::Paths;
+use Precache::WorkerProfile;
+
+# v0.23.0 —— C4：受控 worker profile 采集（daemon + worker + CLI + 契约）。
+# 覆盖：daemon profile-collect 成功（CLI 走 daemon）、协议别名/非法请求/attach 拒绝、
+#       eval 超时后服务仍可用、disabled daemon、CLI 直跑回退、WorkerProfile 纯函数。
+
+my $tmp = $*TMPDIR.add("precache-c4-profile-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root-io = $?FILE.IO.parent.parent;
+my $exe = $*EXECUTABLE.Str;
+my $daemon-cli = $root-io.add('bin').add('precache-daemon.raku').absolute.Str;
+my $profile-cli = $root-io.add('bin').add('precache-profile').absolute.Str;
+my $worker-cli = $root-io.add('bin').add('precache-worker.raku').absolute.Str;
+
+my $old-home-env = %*ENV<PRECACHE_HOME>;
+END {
+    if $old-home-env.defined { %*ENV<PRECACHE_HOME> = $old-home-env }
+    else { %*ENV<PRECACHE_HOME>:delete }
+    try { rm-tree($tmp) };
+}
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+
+sub run-cli(*@args --> Hash) {
+    my $p = run $exe, $profile-cli, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+
+sub free-port(--> Int) {
+    my $s = IO::Socket::INET.new(:listen, :localaddr<127.0.0.1>, :localport(0));
+    my $p = $s.localport;
+    $s.close;
+    $p;
+}
+
+# 启动 daemon（隔离 PRECACHE_HOME；cwd 指向空临时目录避免读仓库 preload 配置）
+sub start-daemon(Str:D :$home!, Str:D :$out-dir = '', Bool:D :$use-arg = True --> Hash) {
+    my $d = $tmp.add('daemon-cwd-' ~ (now * 1000).floor);
+    $d.mkdir;
+    my @argv = ($exe, '-I' ~ $root-io.add('lib').absolute.Str, $daemon-cli);
+    @argv.push('--profile-out=' ~ $out-dir) if $out-dir.chars && $use-arg;
+    my $proc;
+    my $start;
+    my $ob = '';
+    my $eb = '';
+    {
+        temp %*ENV<PRECACHE_HOME> = $home;
+        temp %*ENV<PRECACHE_IDLE_EXIT_S> = '90';
+        temp %*ENV<PRECACHE_PROFILE_OUT> = ($out-dir.chars && !$use-arg) ?? $out-dir !! '';
+        temp %*ENV<PRECACHE_WARM_ROOT> = '';
+        temp %*ENV<PRECACHE_PRELOAD> = '';
+        temp %*ENV<PRECACHE_AUTO_SNAPSHOT> = '0';
+        my $old-cwd = $*CWD;
+        try {
+            chdir($d.Str);
+            $proc = Proc::Async.new(|@argv);
+            $proc.stdout.tap(-> $c { $ob ~= $c });
+            $proc.stderr.tap(-> $c { $eb ~= $c });
+            $start = $proc.start;
+            CATCH { default { } }
+        }
+        try { chdir($old-cwd.Str) };
+    }
+    my $rt = $home.IO.add('runtime.json');
+    if $proc.defined && $start.defined {
+        my Int $n = 0;
+        while $n < 80 && !$rt.e {
+            last if $start.status !~~ Planned;
+            sleep 0.25;
+            $n++;
+        }
+    }
+    %( proc => $proc, start => $start, runtime => $rt, home => $home,
+       stdout => $ob, stderr => $eb );
+}
+
+sub stop-daemon(%dm --> Nil) {
+    try { %dm<proc>.kill('KILL') } if (%dm<proc> // Nil).defined;
+    await Promise.anyof(%dm<start>, Promise.in(2)) if (%dm<start> // Nil).defined;
+}
+
+sub daemon-hello(%dm --> Hash) {
+    my %info = from-json(%dm<runtime>.slurp(:enc('utf8')));
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port(%info<port>.Int));
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'hello', token => %info<token>, proto => PROTO-VERSION )));
+    my $ack = $rd.next-frame;
+    %( sock => $sock, rd => $rd, ack => $ack, info => %info );
+}
+
+sub daemon-call(%dm, Hash:D $req --> Hash) {
+    my %h = daemon-hello(%dm);
+    %h<sock>.write(encode-frame($req));
+    my %res = %();
+    my Int $n = 0;
+    while $n < 20 {
+        my $f = %h<rd>.next-frame;
+        last unless $f.defined;
+        if (($f<op> // '') eq 'profile-result') { %res = %($f); last }
+        if (($f<op> // '') eq 'done') { %res = %($f); last }
+        $n++;
+    }
+    try { %h<sock>.close };
+    %res;
+}
+
+# 纯函数：路径/ kind / schema
+is profile-extension('instrumented'), '.sql', 'ext: instrumented -> .sql';
+is profile-extension('heap'), '.mvmheap', 'ext: heap -> .mvmheap';
+ok profile-kind-valid('instrumented'), 'kind: instrumented valid';
+ok profile-kind-valid('heap'), 'kind: heap valid';
+nok profile-kind-valid('nope'), 'kind: nope invalid';
+is resolve-profile-dir(:arg('')), ((%*ENV<PRECACHE_PROFILE_OUT> // '').Str), 'resolve-profile-dir 空 -> env/空';
+is resolve-profile-dir(:arg('/x/y')), '/x/y', 'resolve-profile-dir 参数优先';
+my $pp = resolve-profile-path(:out('C:/tmp/dir/'), :kind('heap'));
+like $pp, / 'worker-' \d+ '-' \d+ '.mvmheap' $ /, 'resolve-profile-path 目录+heap 生成唯一名';
+my $pp2 = resolve-profile-path(:out('C:/tmp/foo'), :kind('instrumented'));
+like $pp2, / 'foo.sql' $ /, 'resolve-profile-path 文件自动补扩展名';
+
+# ---------------------------------------------------------------------------
+# 1) 开启采集的 daemon：status / 成功采集（CLI 走 daemon）/ 拒绝类 / 超时服务保持
+# ---------------------------------------------------------------------------
+my $home1 = $tmp.add('home1'); $home1.mkdir;
+my $out1 = $tmp.add('out1'); $out1.mkdir;
+my %dm1 = start-daemon(:home($home1.Str), :out-dir($out1.Str));
+ok %dm1<runtime>.e, 'daemon1: runtime.json 已生成';
+
+# status op（无需 hello）
+{
+    my %info = from-json(%dm1<runtime>.slurp(:enc('utf8')));
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port(%info<port>.Int));
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status' )));
+    my $f = $rd.next-frame;
+    try { $sock.close };
+    ok $f.defined, 'status: 有回包';
+    if $f.defined {
+        ok $f<worker_profile><enabled>, 'status: worker_profile.enabled=true';
+        is $f<worker_profile><out_dir>, $out1.absolute.Str, 'status: out_dir 回显';
+        is $f<worker_profile><schema>, 'precache-worker-profile-1', 'status: schema';
+        is $f<worker_profile><collected>, 0, 'status: collected 初始 0';
+    }
+}
+
+# 1a) 协议别名 worker-profile + 空 code 校验（不启动进程，快）
+{
+    my %r = daemon-call(%dm1, %( op => 'worker-profile', id => 11, code => '' ));
+    is %r<schema>, 'precache-worker-profile-1', 'alias: worker-profile 返回 profile-result';
+    is %r<status>, 'invalid_request', 'alias: 空 code -> invalid_request';
+    is %r<reason>, 'code_missing', 'alias: reason=code_missing';
+    nok %r<ok>, 'alias: ok=false';
+}
+
+# 1b) 非法 kind / runs / attach 拒绝（快）
+{
+    my %rk = daemon-call(%dm1, %( op => 'profile-collect', id => 12, code => 'say 1', kind => 'bogus' ));
+    is %rk<status>, 'invalid_request', 'kind: bogus -> invalid_request';
+    is %rk<reason>, 'invalid_kind', 'kind: reason=invalid_kind';
+    my %rr = daemon-call(%dm1, %( op => 'profile-collect', id => 13, code => 'say 1', runs => 0 ));
+    is %rr<status>, 'invalid_request', 'runs: 0 -> invalid_request';
+    is %rr<reason>, 'invalid_runs', 'runs: reason=invalid_runs';
+    my %ra = daemon-call(%dm1, %( op => 'profile-collect', id => 14, code => 'say 1', target => 'resident' ));
+    is %ra<status>, 'unsupported', 'attach 常驻 worker: unsupported';
+    is %ra<error>, 'attach_unsupported', 'attach: attach_unsupported';
+    is %ra<service_preserved>, True, 'attach: service_preserved=true';
+}
+
+# 1c) 成功采集：用 CLI 走 daemon -> JSON 回执
+{
+    %*ENV<PRECACHE_HOME> = $home1.Str;
+    my $out-file = $out1.add('cli-good.sql');
+    my %c = run-cli('-e', 'say 6 * 7', '--runs=1', '--out=' ~ $out-file.Str, '--json');
+    is %c<exitcode>, 0, 'CLI(daemon): exit 0';
+    my %j = from-json(%c<out>);
+    is %j<schema>, 'precache-worker-profile-1', 'CLI(daemon): schema';
+    ok %j<ok>, 'CLI(daemon): ok';
+    is %j<status>, 'ok', 'CLI(daemon): status=ok';
+    is %j<mode>, 'daemon', 'CLI(daemon): mode=daemon';
+    is %j<profile_file>, $out-file.absolute.Str, 'CLI(daemon): profile_file';
+    ok %j<profile_bytes> > 0, 'CLI(daemon): profile_bytes > 0';
+    ok %j<profile_digest>.chars == 8, 'CLI(daemon): digest 8 hex';
+    is %j<profile_kind>, 'instrumented', 'CLI(daemon): kind';
+    is %j<runs>, 1, 'CLI(daemon): runs=1';
+    is %j<runs_ok>, 1, 'CLI(daemon): runs_ok=1';
+    ok %j<worker_pid> > 0, 'CLI(daemon): worker_pid > 0';
+    is %j<terminated>, 'graceful', 'CLI(daemon): terminated=graceful';
+    is %j<last_result><exit_code>, 0, 'CLI(daemon): eval exit 0';
+    like %j<last_result><out>, /42/, 'CLI(daemon): eval 输出 42';
+    ok %j<window><includes_worker_startup>, 'CLI(daemon): 窗口含 worker 启动';
+    ok %j<window><includes_preload>, 'CLI(daemon): 窗口含 preload';
+    is %j<service_preserved>, True, 'CLI(daemon): service_preserved=true';
+    ok $out-file.e, 'CLI(daemon): profile 文件存在';
+    is $out-file.s, %j<profile_bytes>, 'CLI(daemon): 字节数一致';
+    ok %j<tool><name> eq 'Precache', 'CLI(daemon): contract-json 加 tool';
+
+    # status 的 collected/last 已更新
+    my %info = from-json(%dm1<runtime>.slurp(:enc('utf8')));
+    my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port(%info<port>.Int));
+    my $rd = FrameReader.new(sock => $sock);
+    $sock.write(encode-frame(%( op => 'status' )));
+    my $f = $rd.next-frame;
+    try { $sock.close };
+    ok $f<worker_profile><collected> >= 1, 'status: collected 递增';
+    ok $f<worker_profile><last><ok>, 'status: last.ok';
+    is $f<worker_profile><last><profile_file>, $out-file.absolute.Str, 'status: last.profile_file';
+}
+
+# 1d) eval 超时：杀专用 worker -> status=timeout；daemon 仍可服务普通 eval
+{
+    my %rt = daemon-call(%dm1, %( op => 'profile-collect', id => 21, code => 'sleep 10', runs => 1, timeout_ms => 800, preload => False ));
+    nok %rt<ok>, 'timeout: ok=false';
+    is %rt<status>, 'timeout', 'timeout: status=timeout';
+    is %rt<terminated>, 'killed', 'timeout: terminated=killed';
+    is %rt<service_preserved>, True, 'timeout: service_preserved=true';
+    # 服务仍健康：普通 eval 正常回包
+    my %h = daemon-hello(%dm1);
+    %h<sock>.write(encode-frame(%( op => 'eval', id => 22, code => 'say 123' )));
+    my Str $out = '';
+    my Int $code = -1;
+    loop {
+        my $f = %h<rd>.next-frame;
+        last unless $f.defined;
+        if (($f<op> // '') eq 'chunk') { $out ~= ($f<data> // '').Str }
+        elsif (($f<op> // '') eq 'done') { $code = ($f<exit_code> // -1).Int; last }
+    }
+    try { %h<sock>.close };
+    is $code, 0, 'timeout 后服务仍可用：普通 eval exit 0';
+    like $out, /123/, 'timeout 后服务仍可用：普通 eval 输出正确';
+}
+
+# ---------------------------------------------------------------------------
+# 2) daemon 未开启（disabled）：显式拒绝
+# ---------------------------------------------------------------------------
+stop-daemon(%dm1);
+my $home3 = $tmp.add('home3'); $home3.mkdir;
+my %dm3 = start-daemon(:home($home3.Str));
+ok %dm3<runtime>.e, 'daemon3(disabled): runtime.json 已生成';
+{
+    my %rd = daemon-call(%dm3, %( op => 'profile-collect', id => 31, code => 'say 1' ));
+    nok %rd<ok>, 'disabled: ok=false';
+    is %rd<status>, 'disabled', 'disabled: status=disabled';
+    is %rd<error>, 'profile_not_enabled', 'disabled: error=profile_not_enabled';
+    is %rd<service_preserved>, True, 'disabled: service_preserved=true';
+    nok $tmp.add('anything.sql').e, 'disabled: 不写文件';
+}
+# CLI 在 disabled daemon 下自动回退 direct_fallback
+{
+    %*ENV<PRECACHE_HOME> = $home3.Str;
+    my $out-file = $tmp.add('fallback-disabled.sql');
+    my %c = run-cli('-e', 'say 21 * 2', '--runs=1', '--out=' ~ $out-file.Str, '--json');
+    is %c<exitcode>, 0, 'CLI fallback(disabled): exit 0';
+    my %j = from-json(%c<out>);
+    is %j<status>, 'ok', 'CLI fallback(disabled): status=ok';
+    is %j<mode>, 'direct_fallback', 'CLI fallback(disabled): mode=direct_fallback';
+    is %j<fallback_from>, 'daemon_disabled', 'CLI fallback(disabled): fallback_from';
+    like %j<last_result><out>, /42/, 'CLI fallback(disabled): 输出正确';
+    ok %j<profile_bytes> > 0, 'CLI fallback(disabled): profile 文件非空';
+    nok %j<window><includes_worker_startup>, 'CLI fallback: 不含 worker 启动';
+}
+stop-daemon(%dm3);
+
+# ---------------------------------------------------------------------------
+# 3) daemon 未运行：CLI 自动直跑回退（daemon_unavailable）
+# ---------------------------------------------------------------------------
+{
+    my $home4 = $tmp.add('home4'); $home4.mkdir;
+    %*ENV<PRECACHE_HOME> = $home4.Str;
+    my $out-file = $tmp.add('fallback-unavailable.sql');
+    my %c = run-cli('-e', 'say 1 + 2', '--runs=1', '--out=' ~ $out-file.Str, '--json');
+    is %c<exitcode>, 0, 'CLI fallback(unavailable): exit 0';
+    my %j = from-json(%c<out>);
+    is %j<status>, 'ok', 'CLI fallback(unavailable): status=ok';
+    is %j<mode>, 'direct_fallback', 'CLI fallback(unavailable): mode';
+    is %j<fallback_from>, 'daemon_unavailable', 'CLI fallback(unavailable): fallback_from';
+    ok $out-file.e, 'CLI fallback(unavailable): 文件存在';
+}
+
+# CLI 用法错误 exit 2
+{
+    my %c = run-cli('--bogus-flag');
+    is %c<exitcode>, 2, 'CLI 未知参数 exit 2';
+    my %c2 = run-cli('-e', 'say 1', '--kind=bogus');
+    is %c2<exitcode>, 2, 'CLI 非法 kind exit 2';
+}
+
+# worker 源文件包含 shutdown 握手与 profile 元数据
+{
+    my Str $wsrc = $worker-cli.IO.slurp(:enc('utf8'));
+    like $wsrc, / "op eq 'shutdown'" /, 'worker: 支持 shutdown 优雅退出';
+    like $wsrc, / PRECACHE_WORKER_PROFILE_FILE /, 'worker: 回传 profile 元数据';
+}
+
+done-testing;

@@ -83,10 +83,14 @@ sub run-script($sock, Int $id, Str:D $path, @args, Str :$cwd = '', Str :$stdin =
     $code;
 }
 
+my Str $profile-file = (%*ENV<PRECACHE_WORKER_PROFILE_FILE> // '').Str;
+my Str $profile-kind = (%*ENV<PRECACHE_WORKER_PROFILE_KIND> // '').Str;
+
 my $sock = IO::Socket::INET.new(:host<127.0.0.1>, :port($port));
 $sock.write(encode-frame(%(
     op => 'worker-hello', token => $token, proto => PROTO-VERSION, pid => $*PID,
     preloaded => @preloaded.List, preload_failed => @preload-failed.List,
+    profile => %( enabled => $profile-file.chars > 0, file => $profile-file, kind => $profile-kind ),
 )));
 my $rd = FrameReader.new(sock => $sock);
 my Int $req-id = 0;
@@ -95,6 +99,11 @@ loop {
     my $req = $rd.next-frame;
     last unless $req.defined;
     my $op = $req<op> // '';
+    if $op eq 'shutdown' {
+        # 受控优雅退出（0.23.0）：回 shutdown-ack 后正常结束进程，让 MoarVM --profile 落盘。
+        $sock.write(encode-frame(%( op => 'shutdown-ack', id => ($req<id> // 0), pid => $*PID )));
+        last;
+    }
     if $op eq 'ping' {
         $sock.write(encode-frame(%( op => 'pong', id => ($req<id> // 0) )));
         next;

@@ -1,0 +1,279 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-profile —— C4（0.23.0）：受控 worker profile 采集（CLI）
+#   默认走 daemon 的 profile-collect op（专用短命 profiled worker，隔离于常驻 worker）；
+#   daemon 不可用/未开启时透明回退到本地直跑 `raku --profile=FILE ...`（mode=direct_fallback）。
+#   契约见 docs/WORKER-PROFILE-CONTRACT.md。
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use Precache::Paths;
+use Precache::Proto;
+use Precache::WorkerProfile;
+use Precache::Redact;
+use Precache::Contract;
+use JSON::Fast;
+
+sub usage(--> Nil) {
+    say q:to/USAGE/;
+用法: precache-profile -e '<code>' [选项]
+
+  -e, --code=CODE          要采集的 Raku 代码（必填，或 --file=FILE）
+      --file=FILE          从文件读代码
+      --runs=N             执行次数（1..1000，默认 1）
+      --kind=KIND          instrumented（默认，.sql）| heap（.mvmheap）
+      --out=PATH           输出文件或目录（目录：已存在目录或以 / 结尾）
+      --timeout-ms=N       单次 eval 超时（默认 30000）
+      --hello-timeout-ms=N profiled worker 握手超时（默认 15000）
+      --no-preload         不预加载 daemon 的 preload 清单
+      --direct             不连 daemon，直接本地 profiled raku
+      --json               JSON 输出（schema=precache-worker-profile-1）
+      --redact             输出前脱敏（token/password/...）
+  -h, --help               帮助
+
+daemon 侧开启方式：precache-daemon --profile-out=DIR 或 PRECACHE_PROFILE_OUT=DIR。
+USAGE
+}
+
+my Str $code = '';
+my Str $code-file = '';
+my Str $out = '';
+my Str $kind = 'instrumented';
+my Int $runs = 1;
+my Int $timeout-ms = DEFAULT-RUN-TIMEOUT-MS;
+my Int $hello-timeout-ms = DEFAULT-HELLO-TIMEOUT-MS;
+my Bool $preload = True;
+my Bool $as-json = False;
+my Bool $do-redact = False;
+my Bool $direct = False;
+
+my @args = @*ARGS;
+my Int $i = 0;
+while $i < @args.elems {
+    my Str $a = @args[$i].Str;
+    if $a eq '-h' || $a eq '--help' { usage(); exit 0 }
+    elsif $a eq '--json' { $as-json = True }
+    elsif $a eq '--redact' { $do-redact = True }
+    elsif $a eq '--direct' { $direct = True }
+    elsif $a eq '--no-preload' { $preload = False }
+    elsif $a eq '--code' { $i++; $code = @args[$i].Str if $i < @args.elems }
+    elsif $a eq '-e' { $i++; $code = @args[$i].Str if $i < @args.elems }
+    elsif $a eq '--file' { $i++; $code-file = @args[$i].Str if $i < @args.elems }
+    elsif $a eq '--out' { $i++; $out = @args[$i].Str if $i < @args.elems }
+    elsif $a eq '--kind' { $i++; $kind = @args[$i].Str if $i < @args.elems }
+    elsif $a eq '--runs' { $i++; $runs = @args[$i].Int if $i < @args.elems }
+    elsif $a eq '--timeout-ms' { $i++; $timeout-ms = @args[$i].Int if $i < @args.elems }
+    elsif $a eq '--hello-timeout-ms' { $i++; $hello-timeout-ms = @args[$i].Int if $i < @args.elems }
+    elsif $a.starts-with('--code=') || $a.starts-with('-e=') { $code = $a.subst(/^ '--code=' | '-e=' /, '') }
+    elsif $a.starts-with('--file=') { $code-file = $a.subst(/^ '--file=' /, '') }
+    elsif $a.starts-with('--out=') { $out = $a.subst(/^ '--out=' /, '') }
+    elsif $a.starts-with('--kind=') { $kind = $a.subst(/^ '--kind=' /, '') }
+    elsif $a.starts-with('--runs=') { $runs = $a.subst(/^ '--runs=' /, '').Int }
+    elsif $a.starts-with('--timeout-ms=') { $timeout-ms = $a.subst(/^ '--timeout-ms=' /, '').Int }
+    elsif $a.starts-with('--hello-timeout-ms=') { $hello-timeout-ms = $a.subst(/^ '--hello-timeout-ms=' /, '').Int }
+    else { note "未知参数: $a"; usage(); exit 2 }
+    $i++;
+}
+
+if !$code.chars && $code-file.chars {
+    if $code-file.IO.f {
+        $code = $code-file.IO.slurp(:enc('utf8'));
+    }
+    else {
+        note "代码文件不存在: $code-file";
+        exit 2;
+    }
+}
+if !$code.chars {
+    note '缺少 -e/--code 或 --file';
+    usage();
+    exit 2;
+}
+unless profile-kind-valid($kind) {
+    note "不支持的 --kind: $kind（instrumented | heap）";
+    exit 2;
+}
+if $runs < 1 || $runs > MAX-RUNS {
+    note "runs 超出范围 1.." ~ MAX-RUNS ~ ": $runs";
+    exit 2;
+}
+$timeout-ms = DEFAULT-RUN-TIMEOUT-MS if $timeout-ms <= 0;
+$hello-timeout-ms = DEFAULT-HELLO-TIMEOUT-MS if $hello-timeout-ms <= 0;
+
+sub try-daemon(--> Hash) {
+    my $rt = runtime-file;
+    return %( attempted => False, why => 'runtime.json 不存在（daemon 未运行）' ) unless $rt.e;
+    my $info = try from-json($rt.slurp(:enc('utf8')));
+    unless $info.defined && $info ~~ Hash && ($info<port> // Nil).defined {
+        return %( attempted => False, why => 'runtime.json 不可解析' );
+    }
+    my $sock = try IO::Socket::INET.new(:host<127.0.0.1>, :port($info<port>.Int));
+    unless $sock.defined {
+        return %( attempted => False, why => '无法连接 daemon' );
+    }
+    my $res;
+    try {
+        my $rd = FrameReader.new(sock => $sock);
+        $sock.write(encode-frame(%( op => 'hello', token => ($info<token> // ''), proto => PROTO-VERSION )));
+        my $ack = $rd.next-frame;
+        unless $ack.defined && (($ack<op> // '') eq 'ack') {
+            $sock.close;
+            return %( attempted => True, transport_error => 'daemon 未回 ack', result => Nil );
+        }
+        $sock.write(encode-frame(%(
+            op => 'profile-collect', id => 1, code => $code, runs => $runs, kind => $kind,
+            out => $out, timeout_ms => $timeout-ms, hello_timeout_ms => $hello-timeout-ms,
+            preload => $preload, target => 'dedicated',
+        )));
+        my $f = $rd.next-frame;
+        $sock.close;
+        if $f.defined && $f ~~ Hash {
+            $res = %($f);
+        }
+        else {
+            return %( attempted => True, transport_error => 'daemon 未回 profile-result', result => Nil );
+        }
+        CATCH { default { try { $sock.close }; return %( attempted => True, transport_error => .message.Str, result => Nil ) } }
+    }
+    return %( attempted => True, result => $res );
+}
+
+sub run-direct(Str :$fallback-from = '' --> Hash) {
+    my $path = resolve-profile-path(:out($out), :dir((%*ENV<PRECACHE_PROFILE_OUT> // '')), :kind($kind), :pid($*PID));
+    my $ppath = $path.IO;
+    try { $ppath.parent.mkdir; CATCH { default { } } }
+    try { $ppath.unlink if $ppath.e; CATCH { default { } } }
+
+    my $script-path = $*TMPDIR.add("precache-profile-direct-{$*PID}-" ~ (now * 1000000).Int ~ '.raku');
+    $script-path.spurt(q:to/RAKU/, :enc('utf8'));
+my str $code = %*ENV<PRECACHE_PROFILE_CODE> // '';
+my int $runs = (%*ENV<PRECACHE_PROFILE_RUNS> // '1').Int;
+$runs = 1 if $runs < 1;
+for ^$runs { EVAL $code }
+RAKU
+
+    my @argv = ($*EXECUTABLE.Str, '--profile=' ~ $path);
+    @argv.push('--profile-kind=heap') if $kind eq 'heap';
+    @argv.push($script-path.Str);
+
+    my Str $started-at = DateTime.now.Str;
+    my $t0 = now;
+    my $proc;
+    my $start-prom;
+    my Str $spawn-err = '';
+    my Str $out-buf = '';
+    my Str $err-buf = '';
+    my $out-done = Promise.new;
+    my $err-done = Promise.new;
+    {
+        try {
+            temp %*ENV<PRECACHE_PROFILE_CODE> = $code;
+            temp %*ENV<PRECACHE_PROFILE_RUNS> = $runs.Str;
+            $proc = Proc::Async.new(|@argv);
+            $proc.stdout.tap(-> $c { $out-buf ~= $c }, :done({ $out-done.keep(True) }), :quit({ $out-done.keep(False) }));
+            $proc.stderr.tap(-> $c { $err-buf ~= $c }, :done({ $err-done.keep(True) }), :quit({ $err-done.keep(False) }));
+            $start-prom = $proc.start;
+            CATCH { default { $spawn-err = .message.Str } }
+        }
+    }
+    unless $proc.defined && $start-prom.defined {
+        try { $script-path.unlink if $script-path.e; CATCH { default { } } }
+        my %r = profile-result(:op('profile-result'), :ok(False), :status('spawn_failed'),
+            :error("无法启动 raku --profile: $spawn-err"), :reason('spawn_failed'),
+            :profile-file($path), :profile-kind($kind), :runs($runs), :mode('direct_fallback'),
+            :window-started($started-at), :window-finished(DateTime.now.Str));
+        %r<fallback_from> = $fallback-from if $fallback-from.chars;
+        return %r;
+    }
+
+    my $limit-s = ($timeout-ms * $runs + 10000) / 1000;
+    await Promise.anyof($start-prom, Promise.in($limit-s));
+    my Bool $timed-out = False;
+    my Str $terminated = 'graceful';
+    if $start-prom.status ~~ Planned {
+        $timed-out = True;
+        $terminated = 'killed';
+        try { $proc.kill('KILL'); CATCH { default { } } }
+        await Promise.anyof($start-prom, Promise.in(2));
+    }
+    await Promise.anyof($out-done, $err-done, Promise.in(2));
+    sleep 0.05;
+    try { $script-path.unlink if $script-path.e; CATCH { default { } } }
+
+    my Int $exit-code = -1;
+    if $start-prom.status ~~ Kept {
+        my $res = try { $start-prom.result } // Nil;
+        $exit-code = ($res.defined && $res ~~ Proc) ?? $res.exitcode.Int !! -1;
+    }
+
+    my Bool $file-ok = $ppath.e && $ppath.s > 0;
+    my Int $bytes = $ppath.e ?? $ppath.s !! 0;
+    my Str $digest = $file-ok ?? file-digest($ppath) !! '';
+    my Bool $ok = !$timed-out && $file-ok && $exit-code == 0;
+    my Str $status = $ok ?? 'ok' !! ($timed-out ?? 'timeout' !! ($file-ok ?? 'profile_lost' !! 'profile_lost'));
+    my Str $error = $ok ?? '' !! ($timed-out ?? '直跑超时，已杀死进程'
+        !! ($file-ok ?? "raku --profile 退出码 $exit-code，profile 可能不完整"
+                      !! '未生成 profile 文件（MoarVM --profile 需要正常退出）'));
+
+    my %r = profile-result(
+        :op('profile-result'), :ok($ok), :status($status), :error($error),
+        :profile-file($path), :profile-kind($kind), :profile-bytes($bytes), :profile-digest($digest),
+        :runs($runs), :runs-ok($ok ?? $runs !! 0), :collect-ms(((now - $t0) * 1000).Int),
+        :last-exit-code($exit-code),
+        :last-out-bytes($out-buf.encode('utf8').elems), :last-err-bytes($err-buf.encode('utf8').elems),
+        :last-out(truncate-text($out-buf)), :last-err(truncate-text($err-buf)),
+        :terminated($terminated), :mode('direct_fallback'),
+        :window-started($started-at), :window-finished(DateTime.now.Str),
+        :includes-worker-startup(False), :includes-preload(False),
+    );
+    %r<worker_meta> = %( direct_executable => $*EXECUTABLE.Str, script_cleaned => True );
+    %r<fallback_from> = $fallback-from if $fallback-from.chars;
+    %r;
+}
+
+my %result;
+my Str $fallback-from = '';
+if !$direct {
+    my %d = try-daemon();
+    if (%d<attempted> // False) && (%d<result> // Nil).defined {
+        my %dr = %(%d<result>);
+        if ((%dr<status> // '') eq 'disabled') {
+            $fallback-from = 'daemon_disabled';
+        }
+        else {
+            %result = %dr;
+        }
+    }
+    elsif %d<attempted> {
+        # daemon 有运行时文件但连接/协议失败：也回退本地直跑
+        $fallback-from = 'daemon_unavailable';
+    }
+    else {
+        $fallback-from = 'daemon_unavailable';
+    }
+}
+if !%result.elems {
+    %result = run-direct(:$fallback-from);
+}
+elsif $fallback-from.chars {
+    %result<fallback_from> = $fallback-from unless %result<fallback_from>:exists;
+}
+
+if $do-redact {
+    %result = redact-json(%result);
+}
+
+if $as-json {
+    say to-json(contract-json(%result), :sorted-keys);
+}
+else {
+    say "precache-profile: 状态 {(%result<status> // '?')}（mode={(%result<mode> // '?')}）";
+    say "  profile_file: {(%result<profile_file> // '')}";
+    say "  kind: {(%result<profile_kind> // '')}  bytes: {(%result<profile_bytes> // 0)}  runs: {(%result<runs_ok> // 0)}/{(%result<runs> // 0)}";
+    say "  worker_pid: {(%result<worker_pid> // 0)}  terminated: {(%result<terminated> // '?')}  collect_ms: {(%result<collect_ms> // 0)}";
+    say "  fallback_from: {$fallback-from}" if $fallback-from.chars;
+    say "  error: {(%result<error> // '')}" if (%result<error> // '').chars;
+    for @(%result<warnings> // ()) -> $w { say "  warning: $w" }
+}
+
+exit((%result<ok> // False) ?? 0 !! 1);

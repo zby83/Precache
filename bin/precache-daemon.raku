@@ -19,10 +19,32 @@ use Precache::Metrics;
 use Precache::Preload;
 use Precache::Manifest;
 use Precache::Warm;
+use Precache::WorkerProfile;
 use JSON::Fast;
 
 my $worker-file = $?FILE.IO.parent.add('precache-worker.raku').absolute;
 my $raku = $*EXECUTABLE.Str;
+
+# C4（0.23.0）：受控 worker profile 采集 —— 仅显式开启（--profile-out=DIR / PRECACHE_PROFILE_OUT）。
+my Str $arg-profile-out = '';
+{
+    my @args = @*ARGS;
+    my Int $i = 0;
+    while $i < @args.elems {
+        my Str $a = @args[$i].Str;
+        if $a ~~ /^ '--profile-out=' (.*) $/ { $arg-profile-out = ~$0 }
+        elsif $a eq '--profile-out' && $i + 1 < @args.elems { $i++; $arg-profile-out = @args[$i].Str }
+        elsif $a eq '--help' || $a eq '-h' {
+            say "用法: precache-daemon [--profile-out=DIR]";
+            say "  --profile-out=DIR  开启受控 worker profile 采集（默认关闭；也可用 PRECACHE_PROFILE_OUT）";
+            exit 0;
+        }
+        $i++;
+    }
+}
+my Str $profile-out-dir = resolve-profile-dir(:arg($arg-profile-out));
+my Int $profile-collected = 0;
+my $profile-last = Nil;
 
 # --- 单实例 -------------------------------------------------------------------
 if runtime-file.e {
@@ -505,6 +527,257 @@ sub handle-profile-exec($conn, %req --> Nil) {
             exit_code => 0, total_ms => $total-ms, degraded => False ));
     }
 }
+#| C4（0.23.0）：受控 profile 采集。每次请求独立起一个带 --profile 的短命专用 worker，
+#| 跑完 runs 次 eval 后发 shutdown 让它优雅退出（MoarVM 才落盘 profile），与常驻 shared
+#| worker 完全隔离；任何失败只影响本次请求，daemon 服务继续。契约见 docs/WORKER-PROFILE-CONTRACT.md。
+sub handle-profile-collect($conn, $req --> Nil) {
+    my Int $id = ($req<id> // 0).Int;
+    my $reply = sub (%res) { try $conn.write(encode-frame(%res)) };
+
+    if !$profile-out-dir.chars {
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('disabled'),
+            :error('profile_not_enabled'),
+            :reason('daemon 未开启 profile 采集（启动参数 --profile-out=DIR 或环境变量 PRECACHE_PROFILE_OUT）')));
+        return;
+    }
+
+    my Str $code = ($req<code> // '').Str;
+    if !$code.chars {
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('invalid_request'),
+            :error('code 不能为空'), :reason('code_missing')));
+        return;
+    }
+
+    my Str $target = ($req<target> // 'dedicated').Str;
+    if $target ne 'dedicated' {
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('unsupported'),
+            :error('attach_unsupported'),
+            :reason('MoarVM profiler 只能在进程启动时开启，不能 attach 到已常驻 worker；请用 target=dedicated'),
+            :profile-kind((($req<kind> // 'instrumented').Str))));
+        return;
+    }
+
+    my Str $kind = ($req<kind> // 'instrumented').Str;
+    unless profile-kind-valid($kind) {
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('invalid_request'),
+            :error("不支持的 kind: $kind（支持 instrumented | heap）"), :reason('invalid_kind')));
+        return;
+    }
+
+    my Int $runs = ($req<runs> // 1).Int;
+    if $runs < 1 || $runs > MAX-RUNS {
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('invalid_request'),
+            :error("runs 超出范围 1.." ~ MAX-RUNS ~ ": $runs"), :reason('invalid_runs'), :profile-kind($kind)));
+        return;
+    }
+    my Int $run-timeout = ($req<timeout_ms> // DEFAULT-RUN-TIMEOUT-MS).Int;
+    $run-timeout = DEFAULT-RUN-TIMEOUT-MS if $run-timeout <= 0;
+    my Int $hello-timeout = ($req<hello_timeout_ms> // DEFAULT-HELLO-TIMEOUT-MS).Int;
+    $hello-timeout = DEFAULT-HELLO-TIMEOUT-MS if $hello-timeout <= 0;
+    my Bool $use-preload = (($req<preload> // True) ?? True !! False);
+    my Str $out-spec = ($req<out> // '').Str;
+
+    my Str $path = resolve-profile-path(:out($out-spec), :dir($profile-out-dir), :kind($kind), :pid($*PID));
+    my $ppath = $path.IO;
+    try { $ppath.parent.mkdir; CATCH { default { } } }
+    try { $ppath.unlink if $ppath.e; CATCH { default { } } }
+
+    my $plisten = try IO::Socket::INET.new(:listen, :localaddr<127.0.0.1>, :localport(0));
+    unless $plisten.defined {
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('error'),
+            :error('无法创建 profile worker 专用监听端口'), :reason('listener_failed'), :profile-file($path), :profile-kind($kind)));
+        return;
+    }
+    my Str $pport = $plisten.localport.Str;
+    my Str $ptoken = (^16).map({ (0..255).pick.fmt('%02x') }).join;
+    my Str $preloads = $use-preload ?? $preload-csv !! '';
+
+    my @argv = ($raku, '--profile=' ~ $path);
+    @argv.push('--profile-kind=heap') if $kind eq 'heap';
+    @argv.append(@preload-inc.map({ '-I' ~ $_ }).List);
+    @argv.append($worker-file, $pport, $ptoken, $preloads);
+
+    my $t0 = now;
+    my Str $started-at = DateTime.now.Str;
+    my $proc;
+    my $start-prom;
+    my Str $spawn-err = '';
+    {
+        my $p;
+        try {
+            temp %*ENV<PRECACHE_WORKER_PROFILE_FILE> = $path;
+            temp %*ENV<PRECACHE_WORKER_PROFILE_KIND> = $kind;
+            $p = Proc::Async.new(|@argv);
+            $start-prom = $p.start;
+            $proc = $p;
+            CATCH { default { $spawn-err = .message.Str } }
+        }
+    }
+    unless $proc.defined && $start-prom.defined {
+        try { $proc.kill('KILL') } if $proc.defined;
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status('spawn_failed'),
+            :error("无法启动 profiled worker: $spawn-err"), :reason('spawn_failed'),
+            :profile-file($path), :profile-kind($kind), :terminated('none')));
+        return;
+    }
+
+    # 等 worker 连上专用端口并发 worker-hello（带超时，失败不阻塞服务）
+    my $hello-prom = Promise.new;
+    my $acc-thread = Thread.start({
+        my $c = try $plisten.accept;
+        if $c.defined {
+            my $rd0 = FrameReader.new(sock => $c);
+            my $f = $rd0.next-frame;
+            $hello-prom.keep(%( conn => $c, rd => $rd0, frame => $f ));
+        }
+        else {
+            $hello-prom.keep(Nil);
+        }
+    });
+    await Promise.anyof($hello-prom, Promise.in($hello-timeout / 1000));
+    my $hello = ($hello-prom.status ~~ Kept) ?? $hello-prom.result !! Nil;
+    my %hframe = %();
+    my Bool $have-hello = False;
+    if $hello.defined && ($hello<frame> // Nil).defined {
+        %hframe = %($hello<frame>);
+        $have-hello = ((%hframe<op> // '') eq 'worker-hello') && ((%hframe<token> // '') eq $ptoken);
+    }
+    unless $have-hello {
+        my Str $st = $hello.defined ?? 'proto_error' !! 'spawn_timeout';
+        try { $proc.kill('KILL'); CATCH { default { } } }
+        $reply(profile-result(:op('profile-result'), :$id, :ok(False), :status($st),
+            :error($st eq 'spawn_timeout' ?? "profiled worker 未在 {$hello-timeout}ms 内连上" !! 'profiled worker 握手失败'),
+            :reason($st), :profile-file($path), :profile-kind($kind), :terminated('killed'),
+            :window-started($started-at), :window-finished(DateTime.now.Str),
+            :collect-ms(((now - $t0) * 1000).Int), :includes-preload($use-preload)));
+        return;
+    }
+
+    my %w = %( sock => $hello<conn>, rd => $hello<rd>, pid => (%hframe<pid> // 0).Int );
+    my Bool $is-preloaded = @(%hframe<preloaded> // ()).grep({ $_ ~~ /^ 'Precache' / }).elems > 0;
+
+    my Int $runs-ok = 0;
+    my Int $last-code = -1;
+    my Str $last-out = '';
+    my Str $last-err = '';
+    my Str $fail-status = '';
+    my Str $fail-error = '';
+    for 1..$runs -> $i {
+        my Bool $sent = False;
+        try {
+            %w<sock>.write(encode-frame(%( op => 'eval', id => $i, code => $code, timeout_ms => $run-timeout )));
+            $sent = True;
+            CATCH { default { } }
+        }
+        unless $sent {
+            $fail-status = 'worker_died';
+            $fail-error = '无法向 profiled worker 写入 eval 帧';
+            last;
+        }
+        my $rp = Promise.new;
+        Thread.start({
+            my Str $o = '';
+            my Str $e = '';
+            my Int $cr = -1;
+            my Bool $got = False;
+            loop {
+                my $f = %w<rd>.next-frame;
+                last unless $f.defined;
+                my Str $fop = ($f<op> // '').Str;
+                if $fop eq 'chunk' {
+                    if (($f<stream> // '') eq 'err') { $e ~= ($f<data> // '').Str }
+                    else { $o ~= ($f<data> // '').Str }
+                }
+                elsif $fop eq 'done' {
+                    $cr = ($f<exit_code> // 0).Int;
+                    $got = True;
+                    last;
+                }
+            }
+            $rp.keep(%( got => $got, out => $o, err => $e, exit_code => $cr ));
+        });
+        await Promise.anyof($rp, Promise.in($run-timeout / 1000));
+        if $rp.status ~~ Planned {
+            $fail-status = 'timeout';
+            $fail-error = "eval 超时（>{$run-timeout} ms），已中止 profiled worker";
+            last;
+        }
+        my %rr = $rp.result;
+        unless (%rr<got> // False) {
+            $fail-status = 'worker_died';
+            $fail-error = 'profiled worker 未回 done 帧';
+            last;
+        }
+        $runs-ok++;
+        $last-code = (%rr<exit_code> // -1).Int;
+        $last-out = (%rr<out> // '').Str;
+        $last-err = (%rr<err> // '').Str;
+    }
+
+    my Str $terminated = 'none';
+    my Bool $file-ok = False;
+    my Int $bytes = 0;
+    my Str $digest = '';
+
+    if $fail-status.chars {
+        $terminated = 'killed';
+        try { $proc.kill('KILL'); CATCH { default { } } }
+        await Promise.anyof($start-prom, Promise.in(2));
+        try { %w<sock>.close; CATCH { default { } } }
+        $file-ok = $ppath.e && $ppath.s > 0;
+        $bytes = $ppath.e ?? $ppath.s !! 0;
+        $digest = $file-ok ?? file-digest($ppath) !! '';
+    }
+    else {
+        my Bool $sent-sd = False;
+        try {
+            %w<sock>.write(encode-frame(%( op => 'shutdown', id => 1000000 )));
+            $sent-sd = True;
+            CATCH { default { } }
+        }
+        await Promise.anyof($start-prom, Promise.in(10));
+        if $start-prom.status ~~ Planned {
+            $terminated = 'killed';
+            try { $proc.kill('KILL'); CATCH { default { } } }
+            await Promise.anyof($start-prom, Promise.in(2));
+        }
+        else {
+            $terminated = 'graceful';
+        }
+        try { %w<sock>.close; CATCH { default { } } }
+        $file-ok = $ppath.e && $ppath.s > 0;
+        $bytes = $ppath.e ?? $ppath.s !! 0;
+        $digest = $file-ok ?? file-digest($ppath) !! '';
+    }
+
+    my Int $collect-ms = ((now - $t0) * 1000).Int;
+    my Bool $ok = $fail-status.chars == 0 && $file-ok && $terminated eq 'graceful' && $runs-ok == $runs;
+    my Str $status = $ok ?? 'ok' !! ($fail-status.chars ?? $fail-status !! ($file-ok ?? 'profile_lost' !! 'profile_lost'));
+    my Str $error = $ok ?? '' !! ($fail-error.chars ?? $fail-error
+        !! ($file-ok ?? 'profiled worker 非优雅退出，profile 可能不完整' !! '未生成 profile 文件（MoarVM --profile 需要优雅退出）'));
+
+    my %res = profile-result(
+        :op('profile-result'), :$id, :$ok, :$status, :$error,
+        :profile-file($path), :profile-kind($kind), :profile-bytes($bytes), :profile-digest($digest),
+        :runs($runs), :runs-ok($runs-ok), :worker-pid(%w<pid>), :collect-ms($collect-ms),
+        :last-exit-code($last-code),
+        :last-out-bytes($last-out.encode('utf8').elems),
+        :last-err-bytes($last-err.encode('utf8').elems),
+        :last-out(truncate-text($last-out)), :last-err(truncate-text($last-err)),
+        :$terminated, :mode('daemon'),
+        :window-started($started-at), :window-finished(DateTime.now.Str),
+        :includes-worker-startup(True), :includes-preload($use-preload),
+    );
+    %res<worker_meta> = %( preloaded => @(%hframe<preloaded> // ()).List,
+                            preload_failed => @(%hframe<preload_failed> // ()).List,
+                            profile_enabled => ((%hframe<profile><enabled> // False) ?? True !! False),
+                            running_preload_worker => $is-preloaded );
+    $profile-collected++;
+    $profile-last = %( at => DateTime.now.Str, ok => $ok, status => $status,
+                       profile_file => $path, profile_bytes => $bytes, runs => $runs );
+    $reply(%res);
+}
+
 sub serve-client($conn, FrameReader $rd --> Nil) {
     $conn.write(encode-frame(%( op => 'ack', proto => PROTO-VERSION )));
     loop {
@@ -521,6 +794,10 @@ sub serve-client($conn, FrameReader $rd --> Nil) {
         }
         if $op eq 'profile-exec' {
             handle-profile-exec($conn, $req);
+            next;
+        }
+        if $op eq 'profile-collect' || $op eq 'worker-profile' {
+            handle-profile-collect($conn, $req);
             next;
         }
         unless $op eq 'eval' | 'script' {
@@ -649,6 +926,13 @@ sub handle-status($conn, FrameReader $rd --> Nil) {
         bundles       => [%bundles.values],
         manifest_workers => %manifest-workers.elems,
         profile_workers => %profile-workers.elems,
+        worker_profile => %(
+            enabled     => $profile-out-dir.chars > 0 ?? True !! False,
+            out_dir     => $profile-out-dir,
+            collected   => $profile-collected,
+            last        => $profile-last // Nil,
+            schema      => PROFILE-SCHEMA,
+        ),
         warm          => %(
             enabled    => ($warm-root.chars && $warm-interval > 0) ?? True !! False,
             root       => $warm-root,
