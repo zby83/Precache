@@ -6,7 +6,30 @@
 use lib $?FILE.IO.parent.parent.add('lib');
 use JSON::Fast;
 use Precache::Warm;
+use Precache::Schedule;
 use Precache::Contract;
+
+sub parse-heat(Str:D $s --> Hash:D) {
+    my %h;
+    for $s.split(',') -> $part {
+        my Str $p = $part.trim;
+        next unless $p.chars;
+        my @kv = $p.split('=', 2);
+        my Str $m = @kv[0].trim;
+        next unless $m.chars;
+        my $v = @kv[1];
+        %h{$m} = ($v.defined && $v.Str.trim.chars) ?? ($v.Str.trim.Numeric.Int) !! 1;
+    }
+    %h;
+}
+
+sub parse-priority(Str:D $s --> Int:D) {
+    my Str $v = $s.trim.lc;
+    return 5 if $v eq 'high' || $v eq 'urgent';
+    return 1 if $v eq 'low' || $v eq 'bulk';
+    return 3 if $v eq 'normal' || $v eq 'default';
+    return $v ~~ /^\d+$/ ?? max(1, min(9, $v.Int)) !! 0;
+}
 
 sub usage(--> Nil) {
     print qq:to/HELP/;
@@ -31,7 +54,11 @@ sub usage(--> Nil) {
       --no-events      关闭额外事件源（仅轮询模块文件 mtime/size）
       --rakupm-home=DIR  RakuPM 状态目录（默认 ~/.raku-pm；测试/隔离用）
       --force-all      强制把全部模块视为变更（如 Rakudo/Moar 版本升级后全量重热）
-      --json           机器可读 JSON（schema=precache-warm-1）
+      --parallel=N     并行预热模块数（默认 1；按依赖与传递闭包资源避让，避免并行改同一 precomp 条目）
+      --priority=P     基础优先级：high|normal|low 或 1..9（默认 3；事件类型会抬高优先级）
+      --heat=A,B=N     热点模块加成，如 --heat=Foo,Bar=5
+      --cancel-file=FILE 该文件出现时取消运行中/排队任务并清理子进程（--once/--watch 均支持）；Ctrl+C 同样触发取消
+      --json           机器可读 JSON（schema=precache-warm-1；含 queue：深度/进行中/完成/合并/峰值并行/ETA）
     HELP
 }
 
@@ -49,6 +76,10 @@ my Int $timeout = 120;
 my Bool $events = True;
 my Bool $force-all = False;
 my Str $rakupm-home = '';
+my Int $parallel = 1;
+my Int $priority = 0;
+my %heat-map;
+my Str $cancel-file = '';
 
 for @*ARGS -> $a {
     given $a {
@@ -68,6 +99,19 @@ for @*ARGS -> $a {
         when /^ '--debounce=' (\d+) $/ { $debounce = +$0 }
         when /^ '--max-ticks=' (\d+) $/ { $max-ticks = max(0, +$0) }
         when /^ '--timeout=' (\d+) $/ { $timeout = max(1, +$0) }
+        when /^ '--parallel=' (\d+) $/ { $parallel = max(1, +$0) }
+        when /^ '--priority=' (\S+) $/ {
+            my Int $p = parse-priority(~$0);
+            if $p == 0 {
+                my Str $msg = "非法 --priority：$0（应为 high|normal|low 或 1..9）";
+                if $as-json { say to-json(contract-json(%( schema => 'precache-warm-1', ok => False, error => $msg )), :sorted-keys) }
+                else { note $msg }
+                exit 2;
+            }
+            $priority = $p;
+        }
+        when /^ '--heat=' (.+) $/ { %heat-map = parse-heat(~$0) }
+        when /^ '--cancel-file=' (.+) $/ { $cancel-file = ~$0 }
         default {
             if $as-json {
                 say to-json(contract-json(%( schema => 'precache-warm-1', ok => False, error => "未知参数：$a" )), :sorted-keys);
@@ -114,28 +158,62 @@ unless $once || $watch {
 }
 
 my Int $code = 0;
+my $cancel-token = Precache::Schedule::CancelToken.new;
+my $cancel-watcher;
+my Bool $stop-watch = False;
+if $cancel-file.chars {
+    my Str $cf = $cancel-file;
+    $cancel-watcher = start {
+        until $stop-watch {
+            if $cf.IO.e {
+                $cancel-token.cancel(:reason('cancel_file'));
+                last;
+            }
+            sleep 0.05;
+        }
+    };
+}
+my $sig-tap = try { signal(SIGINT).tap({ $cancel-token.cancel(:reason('signal')) }) };
+sub stop-cancel-watch(--> Nil) {
+    $stop-watch = True;
+    if $cancel-watcher.defined { try { await $cancel-watcher } }
+    if $sig-tap.defined { try { $sig-tap.close } }
+}
 if $once {
-    my $res = try { Precache::Warm::run-warm(:$root, :$state-file, :$dry-run, :$timeout, :$force-all) };
+    my $res = try {
+        Precache::Warm::run-warm(
+            :$root, :$state-file, :$dry-run, :$timeout, :$force-all,
+            :$parallel, :heat(%heat-map), :base-priority($priority), :$cancel-token,
+        );
+    };
     my $err = $!;
+    stop-cancel-watch();
     fail("warm 失败：{$err.message}") if $err.defined;
     if $as-json {
         say to-json(contract-json(%$res), :sorted-keys);
     }
     else {
+        my %q = %($res<queue> // %());
         say "warm ({$res<root>}): changed=" ~ @($res<changed>).join(',')
             ~ " affected=" ~ @($res<affected>).join(',')
             ~ " done={$res<done>} failed={$res<failed>}"
+            ~ " cancelled={$res<cancelled> // 0} parallel={$res<parallel> // 1}"
             ~ ($res<dry_run> ?? ' (dry-run)' !! '');
+        say "  queue: depth={%q<depth> // 0} running={%q<running> // 0}"
+            ~ " completed={%q<completed> // 0} failed={%q<failed> // 0}"
+            ~ " cancelled={%q<cancelled> // 0} merged={%q<merged> // 0}"
+            ~ " peak_parallel={%q<peak_parallel> // 0} remaining={%q<remaining> // 0}"
+            ~ ((%q<eta_ms> // Any).defined ?? " eta={%q<eta_ms>}ms" !! '');
         for @($res<results>) -> $r {
             say "  {$r<status>}  {$r<module>}" ~
                 (($r<elapsed_ms> // Any).defined ?? "  {$r<elapsed_ms>}ms" !! '') ~
                 (($r<error> // '').chars ?? "  {$r<error>}" !! '');
         }
     }
-    $code = $res<ok> ?? 0 !! 1;
+    $code = ($res<ok> && !($res<cancelled> // 0)) ?? 0 !! 1;
 }
 elsif $watch {
-    # 文件轮询：mtime/size 变化才触发；去抖 debounce 秒；最多 max-ticks 次
+    # 文件轮询：mtime/size 变化才触发；去抖窗口内合并重复事件；最多 max-ticks 次
     my $on-event = -> %ev {
         if $as-json {
             my %out = %ev.Hash;
@@ -145,21 +223,25 @@ elsif $watch {
         }
         else {
             say "warm watch tick {%ev<tick>}: affected=" ~ @(%ev<affected> // ()).join(',')
-                ~ " done={%ev<done>} failed={%ev<failed>}";
+                ~ " done={%ev<done>} failed={%ev<failed>} cancelled={%ev<cancelled> // 0}"
+                ~ " merged={%ev<merged> // 0}";
         }
     };
     my $res = try {
         Precache::Warm::watch-warm(
             :$root, :state-file($state-file), :$interval, :$debounce,
             :max-ticks($max-ticks), :dry-run($dry-run), :$timeout, :$on-event,
-            :$events, :$rakupm-home
+            :$events, :$rakupm-home,
+            :$parallel, :heat(%heat-map), :priority($priority), :$cancel-token,
         );
     };
     my $err = $!;
+    stop-cancel-watch();
     fail("watch 失败：{$err.message}") if $err.defined;
     if $as-json && $max-ticks > 0 {
         say to-json(contract-json(%$res), :sorted-keys);
     }
-    $code = 0;
+    $code = ($res<cancelled> // False) && !($max-ticks > 0) ?? 1 !! 0;
 }
+stop-cancel-watch();
 exit $code;

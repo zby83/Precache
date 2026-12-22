@@ -1,6 +1,15 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.20.0** · 2026-12-21
+**当前版本：0.22.0** · 2026-12-22
+
+## v0.22.0 / C2 收尾：预热合并 · 取消 · 优先级 · 并行 · ETA（2026-12-22）
+
+- 新增 `Precache::Schedule`：`CancelToken`（线程安全取消令牌 + 原因）、`priority-rank`/`event-priority`/`module-priorities`、`TaskQueue`（同 key 合并、运行中重复入队合并为一次 pending 重跑、优先级/入队序调度、依赖先行、按模块传递闭包资源避让、排队取消/`cancel-all`、`stats` 队列深度/进行中/完成/合并/峰值并行/ETA）。
+- `Precache::Warm::run-warm` 新参数：`:parallel`、`:cancel-token`、`:%heat`、`:@event-reasons`、`:base-priority`、`:on-progress`；结果与 `warm-status` 暴露 `queue`/`last_queue`；`Proc::Async` 子进程可取消并回收；dry-run 也带队列统计。
+- `watch-warm` 去抖窗口内合并重复模块/事件变化（`merged`/`stats<coalesced_windows>`），窗口内只跑一次 `run-warm`；CLI `--parallel/--priority/--heat/--cancel-file` + SIGINT 取消；daemon `PRECACHE_WARM_PARALLEL`/`PRECACHE_WARM_PRIORITY`。
+- 修复：daemon 轮询 `source-stamp` 未传 `:root` 导致每轮都触发预热；`scan-project` 合并内部依赖与 `reku deps`（reku 解析失败不再清空依赖）。
+- 测试：新增 `t/27-warm-schedule.rakutest` 114 断言；`t/14`–`t/26` 回归通过（全套见 Changes）。
+- 边界：并行是进程级并发；共享传递依赖的任务自动串行（宁慢不冲突）；ETA 只在有已完成任务样本时给出；取消为协作式（50ms 轮询令牌，Windows SIGINT 经 CLI 捕获走同一令牌）。
 
 ## v0.20.0 / profiles_draft 自动生成可执行 profile 绑定（2026-12-21）
 

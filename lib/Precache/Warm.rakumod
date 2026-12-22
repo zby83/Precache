@@ -15,6 +15,7 @@ use nqp;
 use Precache::Paths;
 use Precache::Events;
 use Precache::Watch;
+use Precache::Schedule;
 
 my @PRAGMAS = <
     v6 v6.c v6.d v6.e lib experimental nqp strict warnings fatal variables
@@ -116,9 +117,18 @@ our sub scan-project(Str:D $root, Bool :$use-reku = True --> Hash:D) is export {
                     my %rmods = %($j<modules>);
                     for %modules.keys -> $m {
                         my $rm = %rmods{$m};
-                        if $rm ~~ Hash && ($rm<deps> // Empty) ~~ Positional {
-                            %modules{$m}<deps> = @($rm<deps>).List;
+                        next unless $rm ~~ Hash;
+                        my @merged = @(%modules{$m}<deps> // ());
+                        if ($rm<deps> // Empty) ~~ Positional {
+                            @merged.append(@($rm<deps>));
                         }
+                        my %seen;
+                        my @uniq;
+                        for @merged -> $d {
+                            next if %seen{$d}++;
+                            @uniq.push($d.Str);
+                        }
+                        %modules{$m}<deps> = @uniq.sort.List;
                     }
                     $deps-source = 'reku';
                 }
@@ -236,67 +246,213 @@ our sub plan-warm(Str:D $root, Str:D :$state-file = '' --> Hash:D) is export {
     );
 }
 
+#| 单模块预热子进程（Proc::Async，支持超时与 CancelToken 终止；stderr 摘要进 error）。
+sub run-one-compile(Str:D $mod, Str:D $lib, Int:D $timeout, $cancel-token --> Hash:D) {
+    my $t0 = now;
+    my $proc = try { Proc::Async.new($*EXECUTABLE.Str, "-I$lib", '-e', "use $mod;") };
+    if !$proc.defined {
+        my $msg = $!.defined ?? $!.message.Str !! 'spawn failed';
+        return %( status => 'failed', exitcode => -1,
+                  elapsed_ms => ((now - $t0) * 1000).round(0.1),
+                  error => $msg.substr(0, 200), cancelled_reason => '' );
+    }
+    my Str $err-str = '';
+    my Lock $buf-lock .= new;
+    $proc.stdout.tap(-> $b { });   # 排空 stdout，避免管道阻塞
+    $proc.stderr.tap(-> $b {
+        my Str $s = $b ~~ Str ?? $b !! (try { $b.decode('utf-8') } // '');
+        $buf-lock.protect({ $err-str ~= $s });
+    });
+    my $p = $proc.start;
+    my Bool $cancelled = False;
+    my Bool $timed-out = False;
+    loop {
+        if $cancel-token.defined && $cancel-token.is-cancelled { $cancelled = True; last }
+        if (now - $t0) > $timeout { $timed-out = True; last }
+        last if $p.status ~~ (Kept | Broken);
+        await Promise.anyof($p, Promise.in(0.05));
+    }
+    if $cancelled || $timed-out {
+        try $proc.kill;
+        try { await Promise.anyof($p, Promise.in(2)); }
+    }
+    sleep 0.02;   # 让 stderr tap 收尾
+    my Int $exit = -1;
+    if $p.status ~~ Kept {
+        try {
+            my $pr = $p.result;
+            $exit = ($pr ~~ Proc) ?? $pr.exitcode !! $pr.Int;
+        }
+    }
+    my $elapsed = ((now - $t0) * 1000).round(0.1);
+    my Str $err-s = $buf-lock.protect({ $err-str }).subst(/\s+/, ' ', :g).trim;
+    my Str $reason = '';
+    if $cancelled {
+        $reason = ($cancel-token.defined && $cancel-token.reason.chars) ?? $cancel-token.reason !! 'cancelled';
+    }
+    my Str $status = $cancelled ?? 'cancelled' !! ($timed-out ?? 'failed' !! ($exit == 0 ?? 'done' !! 'failed'));
+    my Int $code = $cancelled ?? -1 !! ($timed-out ?? 124 !! $exit);
+    my Str $error = $cancelled
+        ?? "cancelled:{$reason}"
+        !! ($timed-out ?? "timeout after {$timeout}s"
+        !! ($status eq 'done' ?? '' !! ($err-s.chars ?? $err-s.substr(0, 200) !! "exit code {$exit}")));
+    %( status => $status, exitcode => $code, elapsed_ms => $elapsed,
+       error => $error, cancelled_reason => $reason );
+}
+
 #| 执行一次预热（--dry-run 只计划不执行；失败模块不推进 hash）。
+#| 新增：parallel（可配并发，按依赖/传递闭包资源避让避免并行改同一 precomp 条目）、
+#| cancel-token（取消运行中/排队任务，子进程终止后清理）、heat/event-reasons/base-priority（优先级）、
+#| on-progress（每任务结束回调队列快照）；结果含 queue（深度/进行中/完成/合并/峰值并行/ETA）。
 our sub run-warm(
     Str:D :$root = '.',
     Str:D :$state-file = '',
     Bool :$dry-run = False,
     Int :$timeout = 120,
     Bool :$force-all = False,
+    Int :$parallel = 1,
+    :$cancel-token = Nil,
+    :%heat = {},
+    :@event-reasons = (),
+    Int :$base-priority = 0,
+    Callable :$on-progress,
     --> Hash:D
 ) is export {
+    my $run-t0 = now;
     my Str $sf = $state-file.chars ?? $state-file !! default-state-file.Str;
     my %prev = load-state($sf);
     my %graph = scan-project($root);
     my %modules = %(%graph<modules>);
+    my Str $lib = %graph<lib>;
     my @changed = changed-modules(%graph, %prev, :$force-all);
     my @affected = affected-closure(%graph, @changed);
+    my %affected-set = @affected.map(-> $m { $m.Str => True });
+    my Int $par = $parallel > 0 ?? $parallel !! 1;
+    my Int $base = $base-priority > 0
+        ?? max(1, min(9, $base-priority))
+        !! (@event-reasons.elems ?? event-priority(@event-reasons) !! 3);
+    my %prio = module-priorities(%graph, @affected, :%heat, :$base);
 
     my @results;
     my Bool $all-ok = True;
     my Int $done = 0;
     my Int $failed = 0;
+    my Int $cancelled = 0;
     my %new-files = %(%prev<files> // %()).Hash;   # 保留旧记录，稍后更新
 
+    my %closure-cache;
+    my sub mod-closure(Str:D $m --> List:D) {
+        return %closure-cache{$m} if %closure-cache{$m}:exists;
+        my %seen;
+        my @stack = ($m,);
+        while @stack.elems {
+            my Str $cur = @stack.shift;
+            next if %seen{$cur}++;
+            for @(%modules{$cur}<deps> // ()) -> $d {
+                next unless %modules{$d}:exists;
+                @stack.push($d.Str) unless %seen{$d}:exists;
+            }
+        }
+        %closure-cache{$m} = %seen.keys.sort.List;
+        %closure-cache{$m};
+    }
+
+    my $queue = TaskQueue.new(:name<warm>, :parallel($par));
     for @affected -> $mod {
-        my %info = %modules{$mod};
-        my Str $lib = %graph<lib>;
-        if $dry-run {
-            @results.push: %( module => $mod, status => 'planned', file => %info<rel> );
-            next;
+        my Str $m = $mod.Str;
+        my %info = %modules{$m};
+        my @deps-in;
+        for @(%info<deps> // ()).flat.map(*.Str).grep({ %affected-set{$_}:exists }).unique -> $d {
+            @deps-in.push($d.Str);
         }
-        my $t0 = now;
-        my $p = try { run $*EXECUTABLE.Str, "-I$lib", '-e', "use $mod;", :out, :err };
-        my $run-err = $!;
-        my Str $out-str = '';
-        my Str $err-str = '';
-        my Int $exit = -1;
-        if $p.defined {
-            $out-str = $p.out.slurp(:close);
-            $err-str = $p.err.slurp(:close);
-            $exit = $p.exitcode;
+        my @res;
+        for mod-closure($m).flat -> $r {
+            @res.push($r.Str);
         }
-        else {
-            $err-str = $run-err.defined ?? $run-err.message.Str !! 'spawn failed';
-        }
-        my Bool $ok = $exit == 0;
-        my $elapsed = ((now - $t0) * 1000).round(0.1);
-        if $ok {
-            $done++;
-            %new-files{$mod} = %( file => %info<rel>, hash => %info<hash> );
-        }
-        else {
-            $failed++;
-            $all-ok = False;
-        }
-        @results.push: %(
-            module   => $mod,
-            status   => $ok ?? 'done' !! 'failed',
-            file     => %info<rel>,
-            exitcode => $exit,
-            elapsed_ms => $elapsed,
-            error    => $ok ?? '' !! $err-str.subst(/\s+/, ' ', :g).substr(0, 200),
+        $queue.enqueue(
+            :key($m), :module($m),
+            :priority(%prio{$m} // $base),
+            :deps(@deps-in), :resources(@res),
+            :payload(%( file => %info<rel>, hash => %info<hash> )),
         );
+    }
+
+    if $dry-run {
+        my @ordered = @affected.pairs.sort(-> $a, $b {
+            my Int $pa = %prio{$a.value} // $base;
+            my Int $pb = %prio{$b.value} // $base;
+            $pb <=> $pa || $a.key <=> $b.key;
+        }).map(*.value);
+        for @ordered -> $mod {
+            my %info = %modules{$mod};
+            @results.push: %( module => $mod, status => 'planned', file => %info<rel>,
+                              priority => (%prio{$mod} // $base) );
+        }
+    }
+    else {
+        my Lock $state-lock .= new;
+        my Lock $progress-lock .= new;
+        my $worker = sub {
+            loop {
+                if $cancel-token.defined && $cancel-token.is-cancelled { last }
+                my $task = $queue.next-task();
+                if !$task.elems {
+                    last unless $queue.has-pending();
+                    sleep 0.02;
+                    next;
+                }
+                my Str $mod = $task<module>;
+                my %info = %modules{$mod};
+                my %r = run-one-compile($mod, $lib, $timeout, $cancel-token);
+                my Str $status = %r<status>;
+                $queue.complete($task<key>, :$status, :elapsed-ms(%r<elapsed_ms>));
+                $state-lock.protect({
+                    if $status eq 'done' {
+                        $done++;
+                        %new-files{$mod} = %( file => %info<rel>, hash => %info<hash> );
+                    }
+                    elsif $status eq 'failed' { $failed++; $all-ok = False }
+                    else { $cancelled++; $all-ok = False }
+                    @results.push: %(
+                        module     => $mod,
+                        status     => $status,
+                        file       => %info<rel>,
+                        exitcode   => %r<exitcode>,
+                        elapsed_ms => %r<elapsed_ms>,
+                        error      => %r<error>,
+                        priority   => $task<priority>,
+                    );
+                });
+                if $on-progress.defined {
+                    my %snap = $queue.stats;
+                    %snap<last_module> = $mod;
+                    %snap<last_status> = $status;
+                    $progress-lock.protect({ try $on-progress.(%snap) });
+                }
+            }
+        };
+        if $par <= 1 {
+            $worker.();
+        }
+        else {
+            my @promises = (^$par).map({ start { $worker.() } });
+            await @promises;
+        }
+        # 取消后仍留在队列中的任务统一标记为 cancelled（不留孤儿任务）
+        my @left = $queue.cancel-all();
+        for @left -> $t {
+            my Str $mod = $t<module>;
+            my %info = %modules{$mod};
+            $state-lock.protect({
+                $cancelled++;
+                $all-ok = False;
+                @results.push: %(
+                    module => $mod, status => 'cancelled', file => %info<rel>,
+                    exitcode => -1, elapsed_ms => 0,
+                    error => 'cancelled', priority => $t<priority>,
+                );
+            });
+        }
     }
 
     # 未受影响模块的 hash 同步到当前（含新发现但不在 affected 的情况）
@@ -310,6 +466,8 @@ our sub run-warm(
         %new-files{$m}:delete unless %modules{$m}:exists;
     }
 
+    my %qstats = $queue.stats;
+
     my %state = %(
         schema      => 'precache-warm-1',
         root        => %graph<root>,
@@ -322,7 +480,10 @@ our sub run-warm(
             affected  => @affected.List,
             done      => $done,
             failed    => $failed,
+            cancelled => $cancelled,
             dry_run   => $dry-run,
+            parallel  => $par,
+            queue     => %qstats,
         ),
         last_results => @results.List,
     );
@@ -340,7 +501,11 @@ our sub run-warm(
         affected   => @affected.List,
         done       => $done,
         failed     => $failed,
+        cancelled  => $cancelled,
+        parallel   => $par,
         results    => @results.List,
+        queue      => %qstats,
+        elapsed_ms => ((now - $run-t0) * 1000).round(0.1),
         generation => %state<generation>,
     );
 }
@@ -425,9 +590,11 @@ our sub source-diff(%a, %b --> Hash:D) is export {
     );
 }
 
-#| 文件轮询循环（去抖 + 变化才触发 run-warm；max-ticks>0 用于测试/有限轮询）。
+#| 文件轮询循环（去抖窗口内合并重复事件 + 变化才触发 run-warm；max-ticks>0 用于测试/有限轮询）。
 #| events=True 时同时消费 Precache::Events 的外部事件源（git/lockfile/RakuPM/runtime）；
 #| runtime 版本变化会 force-all 重热全部模块。
+#| 新增：窗口内同一模块/事件的重复变化合并（merged 计数）；parallel/heat/priority 透传 run-warm；
+#| cancel-token 可中断轮询与运行中的预热。
 our sub watch-warm(
     Str:D :$root = '.',
     Str:D :$state-file = '',
@@ -439,15 +606,28 @@ our sub watch-warm(
     Bool :$events = True,
     Str:D :$runtime-version = '',
     Str:D :$rakupm-home = '',
+    Int :$parallel = 1,
+    :%heat = {},
+    Int :$priority = 0,
+    :$cancel-token = Nil,
     Callable :$on-event,
+    Callable :$on-progress,
     --> Hash:D
 ) is export {
     my %prev-stamp;
     my Int $ticks = 0;
     my Int $runs = 0;
     my @events;
+    my %pending-modules;
+    my @pending-event-changes;
+    my %pending-reason-set;
+    my Bool $pending-any = False;
+    my Numeric $pending-last-at = 0;
+    my Int $merged = 0;
+    my Int $coalesced-windows = 0;
     loop {
         $ticks++;
+        last if $cancel-token.defined && $cancel-token.is-cancelled;
         my %stamp = source-stamp(:$root, :$runtime-version, :$rakupm-home, :$events);
         my @diff;
         my @event-changes;
@@ -462,33 +642,73 @@ our sub watch-warm(
             @diff = %stamp<files>.keys.sort.List;
         }
         if @diff.elems || @event-changes.elems {
-            sleep $debounce if $debounce > 0;   # 合并短时间内的连续编辑
+            $coalesced-windows++ if $pending-any;
+            for @diff -> $m {
+                if %pending-modules{$m.Str}:exists { $merged++ }
+                else { %pending-modules{$m.Str} = True }
+            }
+            for @event-changes -> $ec {
+                my Str $src = ($ec<source> // '').Str;
+                my Str $rsn = ($ec<reason> // '').Str;
+                if @pending-event-changes.first({ ($_<source> // '') eq $src && ($_<reason> // '') eq $rsn }).defined {
+                    $merged++;
+                }
+                @pending-event-changes.push(%$ec);
+            }
+            for @event-reasons -> $r { %pending-reason-set{$r.Str} = True }
+            $pending-any = True;
+            $pending-last-at = now;
+        }
+        my Bool $flush = False;
+        if $pending-any {
+            if $debounce <= 0 { $flush = True }
+            elsif (now - $pending-last-at) >= $debounce { $flush = True }
+            elsif $max-ticks > 0 && $ticks >= $max-ticks { $flush = True }
+        }
+        if $flush {
+            my @changed = %pending-modules.keys.sort.List;
+            my @ech = @pending-event-changes.List;
+            my @ereasons = %pending-reason-set.keys.sort.List;
+            my Bool $force-all = @ereasons.first(* eq 'runtime_version_changed').defined;
             my %stamp2 = source-stamp(:$root, :$runtime-version, :$rakupm-home, :$events);
             %prev-stamp = %stamp2;
-            my @changed = @diff;
-            my Bool $force-all = @event-reasons.grep({ $_ eq 'runtime_version_changed' }).elems > 0;
-            my $res = run-warm(:$root, :$state-file, :$dry-run, :$timeout, :$force-all);
+            my $res = run-warm(
+                :$root, :$state-file, :$dry-run, :$timeout, :$force-all,
+                :$parallel, :%heat, :$cancel-token,
+                :event-reasons(@ereasons), :base-priority($priority),
+                :$on-progress,
+            );
             $runs++;
-            my Str $trigger = (@changed.elems && @event-changes.elems)
-                ?? 'both' !! (@event-changes.elems ?? 'events' !! 'files');
+            my Str $trigger = (@changed.elems && @ech.elems)
+                ?? 'both' !! (@ech.elems ?? 'events' !! 'files');
             my %ev = %(
                 tick => $ticks, stamp_changed => @changed.List,
-                event_changes => @event-changes.List,
-                event_reasons => @event-reasons.List,
+                event_changes => @ech.List,
+                event_reasons => @ereasons.List,
                 trigger => $trigger,
                 ok => $res<ok>, done => $res<done>, failed => $res<failed>,
+                cancelled => ($res<cancelled> // 0),
                 changed => $res<changed>, affected => $res<affected>,
                 generation => $res<generation>,
+                queue => $res<queue> // %(),
+                merged => $merged,
             );
             @events.push(%ev);
             $on-event.(%ev) if $on-event.defined;
+            %pending-modules = ();
+            @pending-event-changes = ();
+            %pending-reason-set = ();
+            $pending-any = False;
+            $pending-last-at = 0;
         }
         else {
             %prev-stamp = %stamp;
         }
         last if $max-ticks > 0 && $ticks >= $max-ticks;
+        last if $cancel-token.defined && $cancel-token.is-cancelled;
         sleep $interval if $interval > 0;
     }
+    my Bool $was-cancelled = ($cancel-token.defined && $cancel-token.is-cancelled) ?? True !! False;
     %(
         schema => 'precache-warm-1',
         kind   => 'watch',
@@ -496,6 +716,18 @@ our sub watch-warm(
         ticks  => $ticks,
         runs   => $runs,
         events_enabled => $events,
+        cancelled => $was-cancelled,
+        merged => $merged,
+        stats => %(
+            ticks => $ticks,
+            runs => $runs,
+            merged_events => $merged,
+            coalesced_windows => $coalesced-windows,
+            merged => $merged,
+            parallel => ($parallel > 0 ?? $parallel !! 1),
+            pending_depth => %pending-modules.elems,
+            cancelled => $was-cancelled,
+        ),
         events => @events.List,
     );
 }
@@ -517,6 +749,7 @@ our sub warm-status(Str:D :$state-file = '' --> Hash:D) is export {
         generation => (%st<generation> // 0).Int,
         file_count => (%st<files> // %()).elems,
         last_plan  => %st<last_plan>,
+        last_queue => %(%st<last_plan><queue> // %()),
         last_results => %st<last_results> // [],
     );
 }

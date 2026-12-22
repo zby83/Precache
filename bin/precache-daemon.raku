@@ -779,7 +779,7 @@ loop {
     if $warm-root.chars && $warm-interval > 0 && !$warm-running
        && (time - $last-warm-at) >= $warm-interval {
         $last-warm-at = time;
-        my $cur-stamp = try { Precache::Warm::source-stamp($warm-root) };
+        my $cur-stamp = try { Precache::Warm::source-stamp(:root($warm-root)) };
         my Bool $need-run = True;
         my Bool $force-all = False;
         if $cur-stamp.defined && $warm-last-stamp.defined {
@@ -801,6 +801,10 @@ loop {
                     my @cmd = ($raku-bin, $wscript, "--root=$wroot", '--once',
                         "--state-file=$wstate", '--json');
                     @cmd.push('--force-all') if $force;
+                    my Str $warm-par = (%*ENV<PRECACHE_WARM_PARALLEL> // '').trim;
+                    @cmd.push("--parallel=$warm-par") if $warm-par ~~ /^\d+$/ && $warm-par > 0;
+                    my Str $warm-pri = (%*ENV<PRECACHE_WARM_PRIORITY> // '').trim;
+                    @cmd.push("--priority=$warm-pri") if $warm-pri.chars;
                     my $proc = run @cmd.flat.List, :out, :err;
                     my Str $out-str = $proc.out.slurp(:close);
                     my Str $err-str = $proc.err.slurp(:close);

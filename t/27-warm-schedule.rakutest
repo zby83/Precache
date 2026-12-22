@@ -1,0 +1,336 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Warm;
+use Precache::Schedule;
+
+# 0.22.0 —— C2 收尾：任务合并 / 取消 / 优先级 / 可配并行 / 队列可观测 + ETA。
+
+my $dir = $*TMPDIR.add("precache-sched-{$*PID}");
+%*ENV<PRECACHE_REKU> = $dir.add('no-such-reku').Str;   # 让依赖图走内部提取，测试不依赖外部 Reku 速度
+$dir.mkdir;
+LEAVE {
+    if $dir.d {
+        sub rm(IO::Path $d) {
+            for $d.dir -> $e { if $e.d { rm($e) } else { try $e.unlink } }
+            try $d.rmdir;
+        }
+        rm($dir);
+    }
+}
+
+my sub mkproj(Str:D $name, %mods --> IO::Path) {
+    my IO::Path $d = $dir.add($name);
+    $d.mkdir;
+    my IO::Path $lib = $d.add('lib');
+    $lib.mkdir;
+    for %mods.kv -> $k, $v {
+        $d.add("lib/{$k}.rakumod").spurt($v.Str, :enc('utf8'));
+    }
+    $d;
+}
+
+my sub sleep-mod(Str:D $n, Numeric:D $s = 0.5 --> Str:D) {
+    "unit module {$n};\nBEGIN \{ sleep {$s} \}\nour sub v() is export \{ 1 \}\n"
+}
+
+# ---------------------------------------------------------------- CancelToken
+{
+    my $tok = CancelToken.new;
+    nok $tok.is-cancelled, 'CancelToken 初始未取消';
+    is $tok.reason, '', 'CancelToken 初始原因为空';
+    $tok.cancel(:reason('test'));
+    ok $tok.is-cancelled, 'cancel 后 is-cancelled=True';
+    is $tok.reason, 'test', 'CancelToken 保留取消原因';
+    my Bool $threw = False;
+    try {
+        $tok.throw-if-cancelled;
+        CATCH { default { $threw = True } }
+    }
+    ok $threw, 'throw-if-cancelled 抛错';
+}
+
+# ---------------------------------------------------------------- 优先级函数
+{
+    is priority-rank('high'), 5, 'priority-rank(high)=5';
+    is priority-rank('low'), 1, 'priority-rank(low)=1';
+    is priority-rank('normal'), 3, 'priority-rank(normal)=3';
+    is priority-rank(42), 9, 'priority-rank 数值夹到 9';
+    is event-priority('runtime_version_changed'), 5, 'runtime 事件优先级最高(5)';
+    is event-priority('rakupm_install_or_upgrade'), 5, 'RakuPM install 事件优先级 5';
+    is event-priority('lockfile_changed'), 4, 'lockfile 事件优先级 4';
+    is event-priority('git_head_changed'), 4, 'git HEAD 事件优先级 4';
+    is event-priority('files_changed'), 3, '文件变化事件优先级 3';
+    is event-priority('something_unknown'), 3, '未知事件优先级回落 3';
+    is event-priority('files_changed', 'lockfile_changed'), 4, '多事件取最高优先级';
+
+    my %g = %(
+        modules => %(
+            Core => %( deps => () ),
+            Left => %( deps => ('Core',) ),
+            Right => %( deps => ('Core',) ),
+            Cold => %( deps => () ),
+        ),
+        reverse => %(
+            Core => ('Left', 'Right'),
+        ),
+    );
+    my %prio = module-priorities(%g, ('Core', 'Left', 'Right', 'Cold'),
+        :heat(%( Cold => 5 )));
+    ok %prio<Cold> > %prio<Left>, '热点模块 Cold 优先级高于普通 Left';
+    ok %prio<Core> > %prio<Left>, '被多模块依赖的 Core 优先级加成';
+    is %prio<Left>, 3, '无热度/无反向依赖保持基准 3';
+}
+
+# ---------------------------------------------------------------- TaskQueue 单元
+{
+    my $q = TaskQueue.new(:name<unit>, :parallel(2));
+    my %e1 = $q.enqueue(:key<A>, :module<A>, :priority(3));
+    is %e1<status>, 'enqueued', '首次入队 status=enqueued';
+    my %e2 = $q.enqueue(:key<A>, :module<A>, :priority(5));
+    is %e2<status>, 'merged', '同 key 重复入队被合并';
+    my %s0 = $q.stats;
+    is %s0<total>, 1, '合并后 total 仍为 1';
+    is %s0<merged>, 1, 'stats<merged>=1';
+    is %s0<depth>, 1, '队列深度 depth=1';
+    nok %s0<eta_ms>:exists, '没有已完成任务时不报 eta_ms';
+
+    $q.enqueue(:key<B>, :module<B>, :priority(1));
+    $q.enqueue(:key<C>, :module<C>, :priority(4));
+    $q.enqueue(:key<D>, :module<D>, :priority(9), :deps(('C',)));
+
+    my $t = $q.next-task;
+    is $t<key>, 'A', '最高优先级 A 先出队（A 合并后提升到 5）';
+    my %c1 = $q.complete('A', :status<done>, :elapsed-ms(100));
+    ok !%c1<requeued>, 'A 完成时无 pending 重跑';
+    my %s1 = $q.stats;
+    is %s1<completed>, 1, 'completed=1';
+    is %s1<running>, 0, 'running=0';
+    is %s1<remaining>, 3, 'remaining=3';
+    ok %s1<eta_ms>:exists, '完成后才报 eta_ms';
+    is %s1<eta_ms>, 300, 'ETA = 平均 100ms × 剩余 3 = 300';
+
+    $t = $q.next-task;
+    is $t<key>, 'C', '依赖未完成的高优先级 D 被阻塞，C 先出队';
+    $q.complete('C', :status<done>, :elapsed-ms(50));
+    $t = $q.next-task;
+    is $t<key>, 'D', '依赖完成后 D 以优先级 9 出队';
+    $q.complete('D', :status<done>, :elapsed-ms(30));
+    $t = $q.next-task;
+    is $t<key>, 'B', '最后出队 B';
+    $q.complete('B', :status<done>, :elapsed-ms(20));
+    my %s2 = $q.stats;
+    is %s2<remaining>, 0, '全部完成 remaining=0';
+    is %s2<completed>, 4, 'completed=4';
+    is %s2<eta_ms>, 0, '无剩余任务 ETA=0';
+    is %s2<max_depth>, 4, 'max_depth 记录峰值队列深度';
+}
+{
+    # 资源避让：共享传递依赖闭包的任务不并行（避免并行改同一 precomp 条目）
+    my $q = TaskQueue.new(:parallel(4));
+    $q.enqueue(:key<X>, :priority(3), :resources(('Dep', 'X')));
+    $q.enqueue(:key<Y>, :priority(3), :resources(('Dep', 'Y')));
+    $q.enqueue(:key<Z>, :priority(3), :resources(('Z',)));
+    my $t = $q.next-task;
+    is $t<key>, 'X', 'X 先出队';
+    $t = $q.next-task;
+    is $t<key>, 'Z', '与 X 共享资源的 Y 被避开，Z 出队并行';
+    my %none = $q.next-task;
+    ok !%none.elems, 'X/Z 在跑时 Y 仍被资源阻塞';
+    $q.complete('X', :status<done>, :elapsed-ms(10));
+    $t = $q.next-task;
+    is $t<key>, 'Y', 'X 完成后 Y 出队';
+    $q.complete('Y', :status<done>, :elapsed-ms(10));
+    $q.complete('Z', :status<done>, :elapsed-ms(10));
+    is $q.stats<peak_parallel>, 2, 'peak_parallel=2（X+Z）';
+}
+{
+    # 运行中重复入队：只保留一个 pending 重跑
+    my $q = TaskQueue.new(:parallel(1));
+    $q.enqueue(:key<M1>, :priority(3));
+    my $t = $q.next-task;
+    is $t<key>, 'M1', 'M1 出队运行';
+    my %m1 = $q.enqueue(:key<M1>, :priority(4));
+    is %m1<status>, 'merged', '运行中重复入队仍返回 merged';
+    ok %m1<pending>, '标记 pending 重跑';
+    my %m2 = $q.enqueue(:key<M1>, :priority(2));
+    ok %m2<pending>, '再次重复只合并进同一个 pending';
+    my %m3 = $q.enqueue(:key<M1>);
+    ok %m3<pending>, '多次重复仍只是一个 pending';
+    is $q.stats<merged>, 3, 'merged 累计 3 次';
+    my %cc = $q.complete('M1', :status<done>, :elapsed-ms(20));
+    ok %cc<requeued>, '完成后 pending 转 queued 重跑';
+    $t = $q.next-task;
+    is $t<key>, 'M1', '重跑使用同一 key';
+    $q.complete('M1', :status<done>, :elapsed-ms(15));
+    nok $q.has-pending, '重跑完成后队列为空';
+}
+{
+    # 取消排队任务 / cancel-all
+    my $q = TaskQueue.new(:parallel(1));
+    $q.enqueue(:key<K1>, :priority(3));
+    $q.enqueue(:key<K2>, :priority(1));
+    my $t = $q.next-task;
+    is $t<key>, 'K1', 'K1 运行';
+    nok $q.cancel('K1'), '运行中任务不能只靠队列取消（由 CancelToken 终止子进程）';
+    ok $q.cancel('K2'), '排队任务可取消';
+    my %s = $q.stats;
+    is %s<cancelled>, 1, 'cancelled=1';
+    is %s<queued>, 0, 'queued=0';
+    is $q.cancel-all.elems, 0, '无剩余排队任务';
+    $q.complete('K1', :status<cancelled>, :elapsed-ms(5));
+    is $q.stats<cancelled>, 2, '运行中任务以 cancelled 完成计入统计';
+
+    my $q5 = TaskQueue.new(:parallel(1));
+    $q5.enqueue(:key<P1>, :priority(3));
+    $q5.enqueue(:key<P2>, :priority(2));
+    my @ca = $q5.cancel-all;
+    is @ca.elems, 2, 'cancel-all 返回全部排队任务';
+    is $q5.stats<cancelled>, 2, 'cancel-all 计入 cancelled';
+    nok $q5.has-pending, 'cancel-all 后无待处理任务';
+}
+
+# ---------------------------------------------------------------- run-warm 优先级
+my IO::Path $p-prio = mkproj('prio', %(
+    'Alpha' => "unit module Alpha;\nour sub v() is export \{ 1 \}\n",
+    'Beta'  => "unit module Beta;\nour sub v() is export \{ 2 \}\n",
+    'Gamma' => "unit module Gamma;\nour sub v() is export \{ 3 \}\n",
+));
+{
+    my %r = run-warm(:root($p-prio.Str), :state-file($dir.add('prio-state.json').Str),
+        :heat(%( Gamma => 5 )));
+    is %r<done>, 3, '优先级测试：3 个模块全部预热成功';
+    is %r<failed>, 0, '优先级测试：failed=0';
+    is %r<results>[0]<module>, 'Gamma', 'heat 让 Gamma 优先级最高最先执行（串行）';
+    is %r<results>[0]<priority>, 5, '结果带实际 priority=5';
+    is %r<queue><peak_parallel>, 1, '默认串行 peak_parallel=1';
+    ok %r<queue><eta_ms>:exists, '完成后队列给出 eta_ms';
+    is %r<queue><remaining>, 0, '完成后 remaining=0';
+    is %r<queue><completed>, 3, 'queue<completed>=3';
+    is %r<parallel>, 1, '结果并行度=1';
+    is %r<cancelled>, 0, '无取消';
+
+    my %d = run-warm(:root($p-prio.Str), :state-file($dir.add('prio-dry.json').Str),
+        :dry-run, :heat(%( Gamma => 5 )));
+    is %d<results>[0]<module>, 'Gamma', 'dry-run 计划顺序同样反映优先级';
+    is %d<results>[0]<status>, 'planned', 'dry-run 结果为 planned';
+    is %d<queue><total>, 3, 'dry-run 队列统计 total=3';
+}
+{
+    # 进度回调 + 真实 ETA 采样
+    my @snaps;
+    my %rc = run-warm(:root($p-prio.Str), :state-file($dir.add('progress-state.json').Str),
+        :force-all, :parallel(1), :on-progress(-> %q { @snaps.push(%q) }));
+    is %rc<done>, 3, 'progress 测试完成 3 个';
+    is @snaps.elems, 3, 'on-progress 每个任务回调一次';
+    ok @snaps.first({ ($_<completed> // 0) >= 1 && ($_<eta_ms> // Any).defined && $_<eta_ms> > 0 }).defined,
+        '进度快照含真实 ETA（已完成平均 × 剩余）';
+    ok @snaps.first({ ($_<depth> // -1) >= 0 && ($_<peak_parallel> // 0) >= 1 }).defined,
+        '进度快照含 depth/peak_parallel 等队列字段';
+    is @snaps[*-1]<remaining>, 0, '最后一次快照 remaining=0';
+}
+
+# ---------------------------------------------------------------- 并行 + 资源避让
+my IO::Path $p-par = mkproj('par', %(
+    'M1' => sleep-mod('M1', 0.5),
+    'M2' => sleep-mod('M2', 0.5),
+    'M3' => sleep-mod('M3', 0.5),
+));
+{
+    my %r = run-warm(:root($p-par.Str), :state-file($dir.add('par-state.json').Str),
+        :parallel(3));
+    is %r<done>, 3, '并行：3 个模块全部预热';
+    is %r<parallel>, 3, '结果 parallel=3';
+    ok %r<queue><peak_parallel> >= 2, 'parallel=3 时峰值并行 >= 2';
+    ok %r<queue><peak_parallel> <= 3, '峰值并行不超过配置并行度';
+    is %r<queue><max_depth>, 3, '并行队列 max_depth=3';
+}
+my IO::Path $p-dep = mkproj('dep', %(
+    'Core'  => "unit module Core;\nour sub core_v() is export \{ 9 \}\n",
+    'Left'  => "unit module Left;\nuse Core;\nBEGIN \{ sleep 0.5 \}\nour sub v() is export \{ 1 \}\n",
+    'Right' => "unit module Right;\nuse Core;\nBEGIN \{ sleep 0.5 \}\nour sub v() is export \{ 2 \}\n",
+));
+{
+    my %r = run-warm(:root($p-dep.Str), :state-file($dir.add('dep-state.json').Str),
+        :parallel(2));
+    is %r<done>, 3, '共享依赖项目：3 个模块全部预热';
+    is %r<queue><peak_parallel>, 1, '共享传递依赖（Core）的任务不并行，避免并行改同一 precomp 条目';
+}
+
+# ---------------------------------------------------------------- 取消（运行中 + 排队）
+my IO::Path $p-cancel = mkproj('cancel', %(
+    'Slow' => sleep-mod('Slow', 4),
+    'Fast' => "unit module Fast;\nour sub v() is export \{ 1 \}\n",
+));
+{
+    my $tok = CancelToken.new;
+    my $cancel-at = start { sleep 0.7; $tok.cancel(:reason('test-cancel')) };
+    my $t0 = now;
+    my %r = run-warm(:root($p-cancel.Str), :state-file($dir.add('cancel-state.json').Str),
+        :parallel(1), :heat(%( Slow => 5 )), :cancel-token($tok));
+    await $cancel-at;
+    my $wall = ((now - $t0) * 1000).Int;
+    is %r<done>, 0, '取消后无 done 任务';
+    is %r<cancelled>, 2, '运行中 + 排队任务均被取消';
+    is %r<failed>, 0, '取消不计入 failed';
+    nok %r<ok>, '取消导致 ok=false';
+    is %r<results>.first({ $_<module> eq 'Slow' })<status>, 'cancelled', '运行中的 Slow 状态 cancelled';
+    is %r<results>.first({ $_<module> eq 'Fast' })<status>, 'cancelled', '排队的 Fast 被取消';
+    ok %r<results>.first({ $_<module> eq 'Slow' })<error>.contains('test-cancel'),
+        '取消原因写入 error（cancelled:test-cancel）';
+    is %r<queue><remaining>, 0, '取消后队列 remaining=0';
+    is %r<queue><running>, 0, '取消后无 running';
+    is %r<queue><cancelled>, 2, 'queue<cancelled>=2';
+    ok $wall < 3500, "取消及时（实际 {$wall}ms < 3500ms，慢模块本身需睡 4s）";
+}
+
+# ---------------------------------------------------------------- watch 合并窗口
+my IO::Path $p-watch = mkproj('watchm', %(
+    'A' => "unit module A;\nour sub v() is export \{ 1 \}\n",
+    'B' => "unit module B;\nour sub v() is export \{ 2 \}\n",
+));
+{
+    my $sc = start {
+        sleep 0.4;
+        $p-watch.add('lib/A.rakumod').spurt("unit module A;\nour sub v() is export \{ 2 \}\n", :enc('utf8'));
+        sleep 1.05;
+        $p-watch.add('lib/A.rakumod').spurt("unit module A;\nour sub v() is export \{ 3 \}\n", :enc('utf8'));
+    };
+    my %r = watch-warm(:root($p-watch.Str), :state-file($dir.add('watchm-state.json').Str),
+        :interval(1), :debounce(2), :max-ticks(3), :dry-run, :events(False), :parallel(2));
+    await $sc;
+    is %r<runs>, 1, '去抖窗口内多次重复变化只触发一次预热（合并）';
+    ok %r<merged> >= 1, 'merged 计数 >= 1';
+    is %r<stats><coalesced_windows> >= 1, True, 'coalesced_windows 记录合并发生';
+    is %r<events>.elems, 1, '只产生一次 watch 事件';
+    ok %r<events>[0]<stamp_changed>.List.first(* eq 'A').defined,
+        '合并后的事件仍包含变更模块 A';
+    is %r<events>[0]<queue><parallel>, 2, 'watch 事件携带队列统计（parallel=2）';
+    nok %r<cancelled>, 'watch 未被取消';
+}
+
+# ---------------------------------------------------------------- CLI：--cancel-file / --priority / --parallel / queue JSON
+{
+    my Str $warm-cli = $*PROGRAM.IO.parent.parent.add('bin/precache-warm').Str;
+    my IO::Path $flag = $dir.add('cancel.flag');
+    $flag.spurt('cancel');
+    my $proc = run $*EXECUTABLE.Str, $warm-cli,
+        "--root={$p-cancel.Str}", '--once',
+        "--state-file={$dir.add('cli-cancel-state.json').Str}",
+        '--parallel=2', '--priority=high',
+        "--cancel-file={$flag.Str}",
+        '--json', :out, :err;
+    my Str $out = $proc.out.slurp(:close);
+    my Str $err = $proc.err.slurp(:close);
+    my $j = try { from-json($out) };
+    ok ($j.defined && $j ~~ Hash), 'CLI 输出可解析 JSON';
+    is $j<ok>, False, 'CLI 取消后 ok=false';
+    is $j<cancelled>, 2, 'CLI 取消 2 个任务';
+    is $j<parallel>, 2, 'CLI 透传 --parallel=2';
+    ok ($j<queue>:exists) && $j<queue><remaining> == 0, 'CLI JSON 含 queue 统计且 remaining=0';
+    is $j<results>.elems, 2, 'CLI 结果包含 2 个 cancelled 任务';
+    ok $j<results>.first({ $_<status> eq 'cancelled' }).defined, 'CLI 结果状态为 cancelled';
+    is $proc.exitcode, 1, 'CLI 取消退出码 1';
+}
+
+done-testing;

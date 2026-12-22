@@ -1,5 +1,16 @@
 # Changes
 
+## 0.22.0 - 2026-12-22
+
+- **P3 C2 收尾：预热任务合并 / 取消 / 优先级 / 可配并行 / 队列可观测 + ETA**
+  - 新增 **`Precache::Schedule`**：`CancelToken`（线程安全取消令牌 + 原因）；`priority-rank`/`event-priority`/`module-priorities`（基础优先级 + 事件类型 + 模块热度/被依赖数）；`TaskQueue`（同 key 排队合并、运行中重复入队合并为一次 pending 重跑、按优先级+入队序调度、依赖先行、按模块传递闭包资源避让——共享依赖/同一 precomp 条目的任务不并行、排队取消/`cancel-all`、`stats` 含 `total`/`enqueued`/`merged`/`queued`/`depth`/`running`/`completed`/`failed`/`cancelled`/`remaining`/`max_depth`/`peak_parallel`/`elapsed_ms`，以及基于已完成样本的 `eta_ms`/`avg_task_ms`——无完成样本不报 ETA）
+  - **`Precache::Warm::run-warm`** 新增 `:parallel`、`:cancel-token`、`:%heat`、`:@event-reasons`、`:base-priority`、`:on-progress`：多 worker 并行（依赖 + 资源避让）；`Proc::Async` 子进程可取消（`kill` 并等待回收，不提前占用）；排队任务取消；结果新增 `cancelled`/`parallel`/`elapsed_ms`/`queue`，`last_plan<queue>` 与 `warm-status` 的 `last_queue`；dry-run 也给出队列统计；事件类型/模块热度决定优先级
+  - **`Precache::Warm::watch-warm`** 新增 `:parallel`、`:%heat`、`:priority`、`:$cancel-token`、`:on-progress`；去抖窗口内合并重复模块/事件变化（`merged` / `stats<coalesced_windows>`），窗口内只触发一次 `run-warm`；事件携带 `queue`/`merged`/`cancelled`
+  - **CLI `precache-warm`**：`--parallel=N`、`--priority=high|normal|low|1..9`、`--heat=Mod[,Mod=N...]`、`--cancel-file=FILE`（文件出现即取消）与 `SIGINT` 取消；文本/JSON 输出队列统计与 ETA；取消退出码 1（`--priority` 非法退出码 2）
+  - **daemon**：`PRECACHE_WARM_PARALLEL` / `PRECACHE_WARM_PRIORITY` 透传给 `precache-warm`；修复预热轮询 `source-stamp` 调用未传 `:root` 导致每轮都判定需要预热的问题
+  - **`scan-project`**：`reku deps --json` 结果与内部 `use/require` 提取合并（reku 解析失败/缺项不再清空依赖），保证并行调度的依赖/资源避让正确
+  - 测试：新增 **`t/27-warm-schedule.rakutest`**（114 断言：`CancelToken`、优先级函数、`TaskQueue` 合并/依赖/共享依赖串行/取消/ETA、`run-warm` 优先级顺序/并行峰值/共享依赖串行/取消实时性与排队取消/进度快照 ETA、`watch-warm` 去抖窗口合并、CLI `--cancel-file` JSON 与队列字段）；`t/14`–`t/26` 回归通过
+
 ## 0.21.0 - 2026-12-22
 
 - **P3 余项：真 OS 文件监听 + 更多事件源**
