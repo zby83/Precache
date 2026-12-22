@@ -1,5 +1,57 @@
 # Changes
 
+## 0.23.0 - 2026-12-22
+
+- **C3 / P4 余项：一键写 META6/文件（显式 opt-in）+ 自动差分基准 + 只读消费 `raku-pm precomp plan`**
+  - 新增 **`Precache::ApplyDraft`**：`apply-suggestion` / `merge-meta6`（纯函数 + dry-run + 落盘规划）；
+    `precache-suggest --write` 才真正写入 adapter 源文件并合并 META6（默认只给 `apply_draft` 规划、
+    绝不碰磁盘）；写前受 `write_ready`（confidence=certain）、路径安全（拒绝绝对路径/`..`/`META6.json`）、
+    adapter 已存在差异、META6 缺失/非法、provides 冲突保护；`--force` 才突破；写前备份
+    `<file>.precache.bak`，临时文件 + rename 原子写；META6 合并保留作者已有字段（entry/mode/
+    adapter 冲突等），补缺失 `preload` 并集与 `profiles`，保留未知顶层字段；`apply_draft` 状态
+    `would_write|written|unchanged|refused` + `reason`/`changed_fields`/`preserved_fields`/`backups`；
+    CLI `--write` 被拒时 exit 1，`--no-backup` 可关备份
+  - 新增 **`Precache::DiffBench` + `bin/precache-diff`**：自动差分基准/耗时对比——baseline/candidate
+    两命令 warmup + 交错采样，逐字节比较 stdout/stderr/exit_code/超时，统计 median/p95/min/mean、
+    delta_ms/delta_pct/speedup，verdict `unchanged|improved|regressed|failed`；独立
+    `RAKUDO_MODULE_DEBUG` 运行统计 `module_files`/`load_events` 对比；`--assert` 门禁（输出不等价
+    或 regressed 时 exit 1）、`--max-regression-pct`/`--improvement-pct`、`--redact`、`--json`
+    （schema `precache-diffbench-1`，含 `tool`/`schema_version`）；单行命令支持引号分割
+  - 新增 **`Precache::PrecompPlan` + `bin/precache-plan`**：只读消费 `raku-pm precomp plan`
+    （`raku-pm/precomp-plan` v1，契约见 `raku-pm/docs/precomp-plan-contract.md`）：校验
+    schema/schema_version/必填类型、`writes` 必须为空（非空 → `valid=false,error=writes_non_empty`）、
+    未知字段记 `ignored_fields`、`suggestions.draft/applied_fields`、`next_step`、`invocation`；
+    `run-precomp-plan` 调 `raku-pm precomp plan <root> --json [--mode --version --from-suggest]`
+    （支持 `--raku-pm=PATH` / `PRECACHE_RAKU_PM`），不写项目文件；CLI `--file=` 可离线消费 JSON，
+    schema `precache-plan-1`
+  - 测试：新增 **`t/28-p4-apply-diff-plan.rakutest`**（126 断言：dry-run 不写盘、显式写 adapter+META6、
+    备份/幂等/force/冲突/不安全路径/META6 缺失非法、端到端 project 扫描→建议→写入→差分对比、
+    plan 合法/错 schema/错版本/非法 JSON/非空 writes/未知字段、fake raku-pm argv 与只读不变性、
+    两个 CLI 输出与退出码）；`t/14`–`t/27` 不回归
+- **C4 / Worker profile（Precache 侧）：受控采集/attach 契约与实现**
+  - daemon 显式开启：`precache-daemon --profile-out=DIR` / `PRECACHE_PROFILE_OUT=DIR`（默认关闭）；
+    `status.worker_profile` 暴露 `enabled/out_dir/collected/last/schema`
+  - daemon 新增 op **`profile-collect`**（别名 `worker-profile`）：每次请求独立拉起带
+    `raku --profile=FILE` 的短命专用 worker（`instrumented` .sql / `heap` .mvmheap），执行
+    `runs` 次 `eval` 后发 `shutdown` 让其优雅退出，MoarVM 才写 profile；独立监听端口、与常驻
+    shared/pending worker 完全隔离；`target=resident` 明确返回 `unsupported/attach_unsupported`
+    （MoarVM 不能热 attach）；eval 超时/握手超时/死亡只杀专用 worker，服务继续；回执
+    schema `precache-worker-profile-1`（`ok/status/profile_file/profile_kind/profile_bytes/
+    profile_digest/runs/runs_ok/worker_pid/terminated/mode/last_result/window/service_preserved/
+    worker_meta`）
+  - `precache-worker.raku`：新增 `shutdown` op（回 `shutdown-ack` 后正常退出）与 worker-hello
+    `profile` 元数据（env `PRECACHE_WORKER_PROFILE_FILE/_KIND`）
+  - 新增 **`bin/precache-profile`**：CLI `-e/--file`、`--runs`、`--kind`、`--out`、`--timeout-ms`、
+    `--hello-timeout-ms`、`--no-preload`、`--direct`、`--json`、`--redact`；默认走 daemon，
+    daemon 不可用/disabled 时透明回退本地 `raku --profile` 直跑（`mode=direct_fallback`，
+    `fallback_from=daemon_unavailable|daemon_disabled`）；采集失败不掩盖；退出码 0/1/2
+  - 新增 **`docs/WORKER-PROFILE-CONTRACT.md`**（开启方式、CLI/协议取数、请求与回执字段、采集窗口、
+    失败回退、可直接运行的受控集成测试命令、给 AI-Prof 的消费说明）；不改 Prof 代码
+  - 测试：新增 **`t/29-worker-profile.rakutest`**（78 断言：WorkerProfile 纯函数、daemon 成功采集
+    CLI JSON、status 计数、alias/invalid/attach 拒绝、超时后普通 eval 仍可用、disabled daemon、
+    CLI 在 disabled/unavailable 下直跑回退、用法错误、worker shutdown 握手）
+- 版本同步：META6.json（0.23.0 + 新 bin/provides）/ README / Changes / HANDOFF / roadmap 实施状态
+
 ## 0.22.0 - 2026-12-22
 
 - **P3 C2 收尾：预热任务合并 / 取消 / 优先级 / 可配并行 / 队列可观测 + ETA**

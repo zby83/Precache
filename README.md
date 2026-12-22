@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.22.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.23.0**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -10,7 +10,7 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
 
-## 状态（v0.22.0：预热任务合并/取消/优先级/并行/ETA 可观测）
+## 状态（v0.23.0：一键写建议 + 自动差分基准 + precomp plan 消费 + 受控 worker profile）
 
 | 项 | 状态 |
 | :--- | :--- |
@@ -36,6 +36,8 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | 统一 JSON 契约（v0.18.0） | ✅ `Precache::Contract`：`precache-xray` / `precache-warm` / `precache-suggest` / `precache-doctor` 的 `--json` 输出统一附加 `schema_version: 1`、`tool: {name: "Precache", version}`、`ok`（保留既有 `schema` 名/字段）；`Precache::Metrics::append` 每行附加 `schema: "precache/metrics-event"`、`schema_version: 1`；`precache-doctor --json` 新增结构化 `check`/`--why`/`--gc`（`schema=precache-doctor-1`）；`t/19-contract.rakutest` 102 断言 |
 | P3 余项（v0.21.0） | ✅ 真 OS 文件监听：`Precache::Watch`（Windows `ReadDirectoryChangesW` + `OVERLAPPED`、Linux `inotify` + `poll(2)`、`poll` 兜底与 `fallback_reason`；`watch-start/watch-next/watch-drain/watch-stop/watch-once`）；✅ 更多事件源：`Precache::Events`（git `.git/HEAD` 符号引用解析/loose refs/`packed-refs`/`index`、锁文件 `raku-pm.lock`/`META6.lock`/`precomp-manifest.json`/`precache.json`、RakuPM 状态目录 install/upgrade、Rakudo/Moar/VM 版本串；`event-stamps`/`event-diff`，schema `precache-events-1`）；✅ 接入 Watch/Warm：`Warm::source-stamp`/`source-diff`、`watch-warm` 默认消费事件源（lockfile/git/RakuPM 变化触发预热、runtime 版本变化 `force-all` 全量重热）、`watch-once events=True` 返回 `event_diff`；CLI `precache-warm --events/--no-events/--rakupm-home`；`t/25` 38 断言、`t/26` 51 断言 |
 | P3 C2 收尾（v0.22.0） | ✅ 新增 `Precache::Schedule`：`CancelToken`（线程安全取消令牌）、`event-priority`/`module-priorities`（事件类型 + 模块热度/被依赖数优先级）、`TaskQueue`（同 key 合并、运行中重复入队合并为一次 pending 重跑、优先级+入队序调度、依赖先行、按传递闭包资源避让（共享依赖不并行）、排队取消/`cancel-all`、`stats` 队列深度/进行中/完成/合并/峰值并行/ETA（基于已完成样本，无样本不报））；`run-warm` 新增 `--parallel` 语义（多 worker 并行，`Proc::Async` 可取消并回收子进程）、`cancel-token`/`heat`/`event-reasons`/`base-priority`/`on-progress`，结果与 `warm-status` 暴露 `queue`/`last_queue`；`watch-warm` 去抖窗口内合并重复变化（`merged`/`stats<coalesced_windows>`）且支持并行/取消/优先级；CLI `precache-warm --parallel/--priority/--heat/--cancel-file` + SIGINT 取消；daemon `PRECACHE_WARM_PARALLEL`/`PRECACHE_WARM_PRIORITY`；修复 daemon 轮询 `source-stamp` 传参与 `scan-project` 合并内部/`reku` 依赖；`t/27-warm-schedule.rakutest` 114 断言 |
+| P4 余项 C3（v0.23.0） | ✅ 一键落盘：`Precache::ApplyDraft` + `precache-suggest --write`（默认 dry-run；`write_ready`/路径安全/adapter/META6/provides 冲突保护；`--force`；备份+原子写；META6 合并保留作者字段；`apply_draft` 状态与字段）；自动差分基准：`Precache::DiffBench` + `bin/precache-diff`（stdout/stderr/exit 字节等价 + median/p95 耗时 + RAKUDO_MODULE_DEBUG 模块加载数对比，`--assert`/`--redact`/`--json` schema `precache-diffbench-1`）；只读消费 `raku-pm precomp plan` v1：`Precache::PrecompPlan` + `bin/precache-plan`（校验 schema/version/writes 为空/未知字段、`invocation`、`--file` 离线或调 raku-pm、schema `precache-plan-1`）；`t/28` 126 断言 |
+| Worker profile C4（v0.23.0） | ✅ daemon `--profile-out=DIR` / `PRECACHE_PROFILE_OUT` 显式开启；`profile-collect`（别名 `worker-profile`）拉起独立短命 `raku --profile` worker，`runs` 次 eval 后 `shutdown` 优雅退出落盘（.sql / .mvmheap）；与常驻 worker 隔离、超时/失败只杀专用进程、服务保持；`status.worker_profile`；CLI `bin/precache-profile`（JSON schema `precache-worker-profile-1`、直跑回退 `direct_fallback`）；worker 支持 `shutdown` + profile 元数据；契约 `docs/WORKER-PROFILE-CONTRACT.md`；`t/29` 78 断言；不改 Prof |
 | P4 自动 profile 建议（v0.16.0 → v0.20.0） | ✅ `Precache::Suggest` + `bin/precache-suggest`：消费 Reku `reach --profile-suggest`（`reku-profile-suggest-1`；v0.17.0 起消费 eager/lazy 闭包与 `lazy_requires`/`routine`），支持多入口（`--entry` 可重复，省略自动取 META6 `bin`）、shared/union 闭包合并、重模块聚合诊断（含 `eager`/`eager_in`）、`raku-pm.precache` META6 草稿（`write_ready` 仅 confidence=certain）；v0.20.0 起 `profiles_draft` 自动生成可执行 profile 绑定（`bindings`/`profiles` + 项目本地 adapter 模块源码，handler 按 `req<direct>` 执行入口并返回结构化 `out/err/exit`；`meta6_draft` 自动带 `provides` 与 `profiles`）；输出 `lazy_reachable_modules`/`lazy_requires`（聚合带 entry）与 lazy warning，preload 仅覆盖 eager 闭包；`--json` schema `precache-suggest-1`、`--limit`；Reku 缺失/失败透明 `ok=false`（不硬依赖）；`t/18-suggest.rakutest` 94 断言、`t/21-suggest-bindings.rakutest` 33 断言 |
 
 ## 快速开始（M1）

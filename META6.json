@@ -1,6 +1,6 @@
 {
   "name": "Precache",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
@@ -15,6 +15,9 @@
     "bin/precache-warm",
     "bin/precache-suggest",
     "bin/precache-bench",
+    "bin/precache-diff",
+    "bin/precache-plan",
+    "bin/precache-profile",
     "bin/precache-explain.raku",
     "bin/precache-doctor.raku"
   ],
@@ -25,10 +28,12 @@
     "Test"
   ],
   "provides": {
+    "Precache::ApplyDraft": "lib/Precache/ApplyDraft.rakumod",
     "Precache::Bench": "lib/Precache/Bench.rakumod",
     "Precache::Contract": "lib/Precache/Contract.rakumod",
     "Precache::Doctor": "lib/Precache/Doctor.rakumod",
     "Precache::Events": "lib/Precache/Events.rakumod",
+    "Precache::DiffBench": "lib/Precache/DiffBench.rakumod",
     "Precache::Explain": "lib/Precache/Explain.rakumod",
     "Precache::Isolation": "lib/Precache/Isolation.rakumod",
     "Precache::Manifest": "lib/Precache/Manifest.rakumod",
@@ -41,6 +46,7 @@
     "Precache::Shim": "lib/Precache/Shim.rakumod",
     "Precache::Suggest": "lib/Precache/Suggest.rakumod",
     "Precache::Snapshot": "lib/Precache/Snapshot.rakumod",
+    "Precache::PrecompPlan": "lib/Precache/PrecompPlan.rakumod",
     "Precache::Preload": "lib/Precache/Preload.rakumod",
     "Precache::ProfileWorker": "lib/Precache/ProfileWorker.rakumod",
     "Precache::XRay": "lib/Precache/XRay.rakumod",
@@ -48,6 +54,7 @@
     "Precache::Watch": "lib/Precache/Watch.rakumod",
     "Precache::Watch::Inotify": "lib/Precache/Watch/Inotify.rakumod",
     "Precache::Watch::InotifyParser": "lib/Precache/Watch/InotifyParser.rakumod",
-    "Precache::Watch::Windows": "lib/Precache/Watch/Windows.rakumod"
+    "Precache::Watch::Windows": "lib/Precache/Watch/Windows.rakumod",
+    "Precache::WorkerProfile": "lib/Precache/WorkerProfile.rakumod"
   }
 }

@@ -1,6 +1,21 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.22.0** · 2026-12-22
+**当前版本：0.23.0** · 2026-12-22
+
+## v0.23.0 / Wave 2：C3 P4 余项 + C4 受控 worker profile（2026-12-22）
+
+- **C3（P4 余项）**：
+  - 一键落盘：新增 `Precache::ApplyDraft`（`apply-suggestion`/`merge-meta6`）。`precache-suggest` 默认只返回 `apply_draft` 规划（`would_write`），**绝不写盘**；只有显式 `--write` 才写 adapter 源文件并合并 META6。保护：`write_ready`（confidence=certain）、路径安全（拒绝绝对/`..`/`META6.json`）、adapter 已存在且内容不同拒绝、META6 缺失/非法拒绝、provides 冲突拒绝；`--force` 才突破；写前备份 `<file>.precache.bak`，临时文件+rename 原子写；合并保留已有 entry/mode/未知字段/已有 provides/profiles，补缺失 preload/profiles；`apply_draft` 含 `status`/`reason`/`changed_fields`/`preserved_fields`/`backups`；CLI `--write` 被拒 exit 1、`--no-backup`。
+  - 自动差分基准：新增 `Precache::DiffBench` + `bin/precache-diff`（`--base=CMD --new=CMD`，引号分割；warmup+采样；stdout/stderr/exit 字节等价 + median/p95/min/mean + delta_ms/pct/speedup；独立 `RAKUDO_MODULE_DEBUG` 统计 `module_files`/`load_events`；`--assert`、`--max-regression-pct`、`--improvement-pct`、`--redact`、`--json` schema `precache-diffbench-1`）。
+  - 只读消费 `raku-pm precomp plan` v1：新增 `Precache::PrecompPlan` + `bin/precache-plan`（校验 schema/version/必填类型；`writes` 非空 → `valid=false,error=writes_non_empty`；未知字段 `ignored_fields`；`suggestions`/`next_step`/`invocation`；`--file=PLAN.json` 离线或调 `raku-pm precomp plan <root> --json [--from-suggest]` via `--raku-pm`/`PRECACHE_RAKU_PM`；schema `precache-plan-1`；不改 raku-pm）。
+  - 测试：`t/28-p4-apply-diff-plan.rakutest` 126 断言（含端到端 project 扫描→建议→写入→差分对比与 fake raku-pm 只读验证）。
+- **C4（Worker profile，Precache 侧）**：
+  - 契约：`docs/WORKER-PROFILE-CONTRACT.md`（开启方式、CLI/协议取数、请求/回执字段、采集窗口、失败回退、可运行集成测试示例、给 AI-Prof 的说明）。
+  - daemon：显式 `--profile-out=DIR` / `PRECACHE_PROFILE_OUT=DIR` 开启（默认关闭）；新增 op `profile-collect`（别名 `worker-profile`）；每次采集独立拉起 `raku --profile=FILE` 短命专用 worker（`instrumented` .sql / `heap` .mvmheap），执行 `runs` 次 eval 后 `shutdown` 优雅退出落盘；独立监听端口，与常驻 worker 隔离；`target=resident` → `unsupported/attach_unsupported`；超时/握手失败/死亡只杀专用 worker，服务继续；`status.worker_profile`（enabled/out_dir/collected/last/schema）；回执 schema `precache-worker-profile-1`。
+  - worker：支持 `shutdown` op（回 `shutdown-ack` 后正常退出）与 hello 中 profile 元数据。
+  - CLI：`bin/precache-profile`（`-e/--file --runs --kind --out --timeout-ms --hello-timeout-ms --no-preload --direct --json --redact`；daemon 不可用/disabled 回退本地直跑 `mode=direct_fallback` + `fallback_from`；退出码 0/1/2）。
+  - 测试：`t/29-worker-profile.rakutest` 78 断言（成功采集、alias、invalid、attach 拒绝、超时后普通 eval 仍可用、disabled、CLI 回退、用法错误、worker 握手）。
+  - 未改 Prof 代码；为 AI-Prof 下轮消费准备契约与数据格式。
 
 ## v0.22.0 / C2 收尾：预热合并 · 取消 · 优先级 · 并行 · ETA（2026-12-22）
 
