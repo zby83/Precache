@@ -1,0 +1,42 @@
+use Test;
+use JSON::Fast;
+
+# v0.23.1 —— 版本/文档守卫：META6 是唯一事实来源，README / HANDOFF / Changes / roadmap 必须与之同步；
+# README / HANDOFF 必须带《Raku 工具链使用手册》入口（Datum 仓维护，7 仓协作）。
+
+my $root = $?FILE.IO.parent.parent;
+my %meta = from-json($root.add('META6.json').slurp(:enc('utf8')));
+my Str $ver = %meta<version>.Str;
+
+my Str $readme  = $root.add('README.md').slurp(:enc('utf8'));
+my Str $handoff = $root.add('docs').add('HANDOFF.md').slurp(:enc('utf8'));
+my Str $changes = $root.add('Changes').slurp(:enc('utf8'));
+my Str $roadmap = $root.add('docs').add('PRECOMP-BREAKTHROUGH-ROADMAP.md').slurp(:enc('utf8'));
+
+my Str $manual-url = 'https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md';
+
+# ---- 版本源一致性 ----
+ok $ver ~~ /^ \d+ '.' \d+ '.' \d+ $/, "META6 version 是 semver（{$ver}）";
+is %meta<name>, 'Precache', 'META6 name=Precache';
+
+ok $readme.contains("**当前版本：{$ver}**"), 'README 当前版本 = META6 version';
+ok $readme.contains("## 状态（v{$ver}："), 'README 状态标题 = 当前版本';
+ok $handoff.contains("**当前版本：{$ver}**"), 'HANDOFF 当前版本 = META6 version';
+ok $roadmap.contains("Precache {$ver}"), 'roadmap 实施状态 = 当前版本';
+
+my @heads = $changes.lines.grep({ $_.Str.starts-with('## ') }).List;
+ok @heads.elems >= 1, 'Changes 有版本条目';
+ok @heads[0].Str.starts-with("## {$ver}"), "Changes 顶部条目 = {$ver}";
+
+# ---- 工具链手册入口 ----
+ok $readme.contains($manual-url), 'README 含工具链手册链接';
+ok $readme.contains('TOOLCHAIN-MANUAL'), 'README 点出 TOOLCHAIN-MANUAL';
+ok $readme.contains('工具链手册'), 'README 有工具链手册入口文字';
+ok $handoff.contains($manual-url), 'HANDOFF 含工具链手册链接';
+
+# ---- 过期文档断言（防止再次回退） ----
+nok $readme.contains('八套 135 断言'), 'README 无过期测试套数（八套 135 断言）';
+nok $readme.contains('诊断/运维（骨架版）'), 'README 不再把 precache-doctor 标为骨架版';
+nok $readme.contains('Tier 1 源码重构（rakuish）未做'), 'README 不再声称 rakuish Tier 1 未做';
+
+done-testing;

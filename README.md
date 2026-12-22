@@ -1,6 +1,6 @@
 # Precache
 
-**当前版本：0.23.0**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.23.1**（以 `META6.json` 为唯一事实来源）
 
 > **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
 
@@ -8,12 +8,15 @@
 
 Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以跑不了"都是设计失败（设计文档 G5 硬约束）——daemon 全挂时透明降级直跑，慢回 1.5 s 但结果一致。
 
-完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案，868 行）。
+完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案 + 范围补注，870 行）。
 
-## 状态（v0.23.0：一键写建议 + 自动差分基准 + precomp plan 消费 + 受控 worker profile）
+**工具链手册**：[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)（Datum 仓维护；把 Datum / Rakuish / RakuBench / Prof / Precache / raku-pm / Reku 七仓串成一套工具链，Precache 篇见第 7 节）。
+
+## 状态（v0.23.1：一键写建议 + 自动差分基准 + precomp plan 消费 + 受控 worker profile）
 
 | 项 | 状态 |
 | :--- | :--- |
+| 工具链手册入口（v0.23.1） | ✅ README / HANDOFF 指向 Datum 仓维护的《[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)》（7 仓协作，Precache 篇见第 7 节）；`t/30-version-guard.rakutest` 守卫 META6 / README / HANDOFF / Changes / roadmap 版本与入口一致 |
 | 设计文档 | ✅ `docs/DESIGN.md`（从侧栏文档原样入库 + 范围补注） |
 | `Precache::Proto` 帧编解码 | ✅ 4 字节大端长度 + UTF-8 JSON；半包/粘包/上限 + `FrameReader` |
 | `Precache::Paths` 磁盘布局 | ✅ `~/.precache`，`PRECACHE_HOME` 可覆盖 |
@@ -82,7 +85,7 @@ M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `
 | M3 蓝绿轮换 | worker 轮换 + 内存封顶 | ✅ 完成：t/07-m3 10 断言（阈值=3 触发轮换→新 worker 状态清空→连续 10 次跨多次轮换全成功；RSS 走 tasklist 可观测） |
 | M4 缓存快照 | 快照生成/铺开/GC + 后台预热 | ✅ 完成：t/08-snapshot 24 断言（create/restore 往返/内容变了不匹配/gc keep）；快照铺开机制就绪，真实 152 s 重建未在本轮测；后台预热未接 daemon |
 | M5 诊断 | doctor 全部检查项 + `--why` 归因 | ✅ 完成：t/09-m5 40 断言（10 种降级场景准确归因）；十套 192 断言 |
-| M6 减重（外部） | 消费 Reku 分区清单 / 源码 Tier 1 落地 | 🟡 消费侧已落（Reku 1.4.0 `reku reach` + `Precache::Preload` 预加载，t/11 33 断言）；**Tier 1 源码重构（rakuish）未做** → 验收线「≤12 模块 / ≤0.6 s」未达（实测 -e 仍 ~80 模块 / ~1.9 s） |
+| M6 减重（外部） | 消费 Reku 分区清单 / 源码 Tier 1 落地 | ✅ 完成：消费侧（Reku 1.4.0 `reku reach` + `Precache::Preload` 预加载，t/11 33 断言）；rakuish 侧 Tier 1 快路径已落地（`Rakuish::Tier1`，`-e '1+1'` 本地模块 22→3 ≤12，rakuish `t/125-tier1.t` 守卫）；M6 三块收官 |
 
 M1–M5 完全在 Precache 范围内；**M6 是外部依赖项**（Reku + 源码重构），单独排期。
 
@@ -93,7 +96,7 @@ Precache/
 ├── bin/precache                  shim 入口（只几行，逻辑在 Precache::Shim）
 ├── bin/precache-daemon.raku      daemon（单实例/调度/隔离开关/超时/蓝绿）
 ├── bin/precache-worker.raku      worker（常驻 Rakudo，EVAL + 捕获输出）
-├── bin/precache-doctor.raku      诊断/运维（骨架版）
+├── bin/precache-doctor.raku      诊断/运维（check / --why / --gc）
 ├── bin/precache-snapshot         precomp 快照 CLI（create/restore/list/gc）
 ├── bin/precache-suggest          P4 profile/preload 建议与重模块诊断 CLI（消费 Reku）
 ├── lib/Precache/
@@ -104,10 +107,11 @@ Precache/
 │   ├── Proc.rakumod              rss-mb（tasklist 解析）
 │   ├── Snapshot.rakumod          precomp 快照（create/restore/list/gc）
 │   └── Suggest.rakumod           P4 profile/preload 建议（消费 Reku，不硬依赖）
-├── t/01-proto … 08-snapshot      八套 135 断言
+├── t/01-proto … 30-version-guard 三十套（断言数见 Changes 各版条目）
 └── docs/
     ├── DESIGN.md                 设计文档 v0.1（权威）
-    └── HANDOFF.md                交接：现状 / 各版记录 / 未决问题
+    ├── HANDOFF.md                交接：现状 / 各版记录 / 未决问题
+    └── WORKER-PROFILE-CONTRACT.md  worker profile 契约（C4）
 ```
 
 ## 开发
@@ -127,6 +131,7 @@ PRECACHE_HOME=$TMPDIR/pc-demo C:/rakudo/bin/raku.exe -Ilib bin/precache-doctor.r
 
 - [Rakuish](../rakuish) — 首个接入用例（`bin/rakuish`，Raku REPL/脚本入口；实测基准来自它）
 - [Reku](../Reku) — 静态工具集；给 Precache 提供符号级可达集分区清单（M6 外部依赖，非硬依赖）
+- [Datum](../Datum) — 工具链编排；维护《[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)》（七仓协作，Precache 篇见第 7 节）
 
 ## 许可
 

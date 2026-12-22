@@ -1,5 +1,22 @@
 # Changes
 
+## 0.23.1 - 2026-12-22
+
+- **文档：README / HANDOFF 加入《Raku 工具链使用手册》入口**
+  - README 顶部新增「工具链手册」行、状态表新增「工具链手册入口」行、「相关项目」新增 Datum 条目；
+    HANDOFF 顶部新增手册入口行与新版本段落；均指向 Datum 仓维护的七仓协作手册
+    [`docs/TOOLCHAIN-MANUAL.md`](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)
+    （Precache 篇见第 7 节）
+  - README 过时信息修正：`bin/precache-doctor.raku` 去掉「骨架版」（M5 起已是完整版 check/--why/--gc）；
+    目录里测试套数「八套 135 断言」→ 当前三十套（`t/01-proto` … `t/30-version-guard`）；
+    M6 里程碑行改为 ✅ 完成（rakuish 侧 `Rakuish::Tier1` 已落地，`-e '1+1'` 本地模块 22→3）；
+    DESIGN 行数 868 → 870（含范围补注）
+  - 新增 **`t/30-version-guard.rakutest`**（版本/文档守卫，15 断言）：META6 `version` == README / HANDOFF
+    「当前版本」== README 状态标题 == roadmap 实施状态 == Changes 顶部条目；README / HANDOFF 含手册链接；
+    README 不得残留过期测试套数、doctor「骨架版」、rakuish Tier 1「未做」字样
+  - 版本同步：META6.json（0.23.1）/ README / Changes / HANDOFF / roadmap 实施状态（无功能变更）
+  - 测试：`t/30-version-guard.rakutest` 15 断言 + 全量 30 套回归全绿
+
 ## 0.23.0 - 2026-12-22
 
 - **C3 / P4 余项：一键写 META6/文件（显式 opt-in）+ 自动差分基准 + 只读消费 `raku-pm precomp plan`**

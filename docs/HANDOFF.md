@@ -1,6 +1,21 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.23.0** · 2026-12-22
+**当前版本：0.23.1** · 2026-12-22
+
+**工具链手册**：[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)（Datum 仓维护；Datum / Rakuish / RakuBench / Prof / Precache / raku-pm / Reku 七仓协作，Precache 篇见第 7 节）
+
+## v0.23.1 / 文档：README / HANDOFF 加入工具链手册入口（2026-12-22）
+
+- **工具链手册入口**：README（顶部「工具链手册」行、状态表「工具链手册入口」行、「相关项目」Datum 条目）与本文顶部指向 Datum 仓维护的
+  [`docs/TOOLCHAIN-MANUAL.md`](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)（七仓协作手册；Precache 篇见第 7 节）。
+- **README 过时信息修正**：`bin/precache-doctor.raku` 去掉「骨架版」（M5 起已是完整版 check/--why/--gc）；
+  目录里测试套数「八套 135 断言」→ 当前三十套（`t/01-proto` … `t/30-version-guard`，断言数见 Changes 各版）；
+  M6 里程碑行更新为 ✅ 完成（rakuish 侧 `Rakuish::Tier1` 已落地，`-e '1+1'` 本地模块 22→3，rakuish `t/125-tier1.t` 守卫）；
+  DESIGN 行数 868 → 870（含范围补注）。
+- **版本守卫**：新增 `t/30-version-guard.rakutest`（15 断言）—— META6 `version` 必须等于 README / HANDOFF「当前版本」、
+  README 状态标题、roadmap 实施状态与 Changes 顶部条目；README / HANDOFF 必须含手册链接；README 不得残留过期套数/骨架版/Tier 1 未做字样。
+- **版本同步**：META6.json / README / Changes / HANDOFF / roadmap → 0.23.1（无功能变更；未 push、未打 tag、未发版）。
+- 测试：`t/30-version-guard.rakutest` 15 断言 + 全量 30 套回归全绿。
 
 ## v0.23.0 / Wave 2：C3 P4 余项 + C4 受控 worker profile（2026-12-22）
 
