@@ -11,6 +11,7 @@ unit module Precache::Suggest;
 
 use JSON::Fast;
 use Precache::Warm;
+use Precache::ApplyDraft;
 
 sub norm-rel(Str:D $s --> Str:D) {
     $s.subst('\\', '/', :g).subst(/^ '.' \//, '');
@@ -135,6 +136,9 @@ our sub suggest-profile(
     Str:D :$mode = 'eval',
     Str:D :$reku = '',
     Int:D :$limit = 10,
+    Bool:D :$write = False,
+    Bool:D :$force = False,
+    Bool:D :$backup = True,
     --> Hash:D
 ) is export {
     my IO::Path $root-io = $root.IO.absolute.IO;
@@ -406,7 +410,7 @@ our sub suggest-profile(
         shared_bytes       => @all-heavy.grep({ $_.<module> (elem) @shared }).map(*<bytes>).sum,
     );
 
-    %(
+    my %res = %(
         schema           => 'precache-suggest-1',
         ok               => True,
         kind             => 'profile-suggest',
@@ -446,4 +450,7 @@ our sub suggest-profile(
         meta6_draft      => %meta6-draft,
         warnings         => @warnings,
     );
+    # 显式 opt-in 落盘规划/执行（默认 dry-run，不写任何文件）。
+    %res<apply_draft> = apply-suggestion(:root($root-io.Str), :suggest(%res), :$write, :$force, :$backup);
+    %res;
 }

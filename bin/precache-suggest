@@ -14,7 +14,8 @@ sub usage(--> Nil) {
 
     用法：
       precache-suggest [--root=DIR] [--entry=FILE]... [--mode=eval]
-                       [--limit=N] [--reku=PATH] [--json] [--out=FILE]
+                       [--limit=N] [--reku=PATH] [--write] [--force] [--no-backup]
+                       [--json] [--out=FILE]
 
     说明：
       --root=DIR      项目根（含 lib/ 与 META6.json；默认当前目录）
@@ -22,12 +23,16 @@ sub usage(--> Nil) {
       --mode=MODE     传给 Reku 的模式（默认 eval）
       --limit=N       重模块诊断输出条数（默认 10；0 = 全部）
       --reku=PATH     显式指定 Reku 命令或 bin/reku.raku（默认 PRECACHE_REKU/兄弟目录）
-      --json          机器可读 JSON（schema=precache-suggest-1）
+      --write         显式 opt-in：写入 adapter 源码并合并 META6.json（默认只出草稿/规划，不写盘）
+      --force         突破 write_ready（confidence!=certain）/ adapter 已存在 / provides 冲突保护
+      --no-backup     写入前不生成 .precache.bak 备份（默认备份）
+      --json          机器可读 JSON（schema=precache-suggest-1，含 apply_draft）
       --out=FILE      同时把 JSON 写入文件
       -h, --help      帮助
 
     边界：
-      Reku 不可用时返回 ok=false（不硬依赖）；静态分析只给建议，不自动改 META6。
+      Reku 不可用时返回 ok=false（不硬依赖）；未带 --write 时静态分析只给建议，绝不改
+      adapter/META6；带 --write 时仍受 write_ready/安全路径/已有文件保护约束（见 apply_draft）。
     HELP
 }
 
@@ -37,11 +42,17 @@ my Str $mode = 'eval';
 my Str $reku = '';
 my Str $out = '';
 my Int $limit = 10;
+my Bool $write = False;
+my Bool $force = False;
+my Bool $no-backup = False;
 my @entries;
 
 for @*ARGS -> $a {
     given $a {
         when '--json' { $as-json = True }
+        when '--write' { $write = True }
+        when '--force' { $force = True }
+        when '--no-backup' { $no-backup = True }
         when '--help' | '-h' { usage(); exit 0 }
         when /^ '--root=' (.+) $/ { $root = ~$0 }
         when /^ '--entry=' (.+) $/ { @entries.push(~$0) }
@@ -63,7 +74,7 @@ for @*ARGS -> $a {
 }
 
 my $res = try {
-    suggest-profile(:$root, :entries(@entries), :$mode, :$limit, :$reku);
+    suggest-profile(:$root, :entries(@entries), :$mode, :$limit, :$reku, :$write, :$force, :backup(!$no-backup));
 };
 my $err = $!;
 if $err.defined {
@@ -116,6 +127,15 @@ elsif $res<ok> {
       ~ " (adapter {$res<profiles_draft><adapter><module> // '?'}::{$res<profiles_draft><adapter><handler> // '?'})";
     say "  meta6_draft (raku-pm.precache):";
     say to-json($res<meta6_draft>, :sorted-keys).lines.map({ "    " ~ $_ }).join("\n");
+    if $res<apply_draft> ~~ Hash {
+        my %ad = $res<apply_draft>;
+        say "  apply_draft: status={%ad<status>} write_ready={%ad<write_ready> ?? 'yes' !! 'no'}"
+          ~ ((%ad<reason> // '').chars ?? " reason={%ad<reason>}" !! '');
+        for @(%ad<changed_fields> // ()) -> $f { say "    changed: {$f}" }
+        for @(%ad<written_files> // ()) -> $f { say "    written: {$f}" }
+        for @(%ad<backups> // ()) -> $f { say "    backup:  {$f}" }
+        for @(%ad<warnings> // ()) -> $w { say "    notice:  {$w}" }
+    }
     for @($res<warnings>) -> $w { say "  warning: {$w}" }
 }
 else {
@@ -124,4 +144,10 @@ else {
     for @($res<warnings> // ()) -> $w { say "  warning: {$w}" }
 }
 
+# --write 显式落盘：refused 时 exit 1；成功/无变化 exit 0。
+if $write && $res<apply_draft> ~~ Hash {
+    my %ad = $res<apply_draft>;
+    my Str $st = (%ad<status> // '').Str;
+    exit 1 if $st eq 'refused';
+}
 exit($res<ok> ?? 0 !! 1);

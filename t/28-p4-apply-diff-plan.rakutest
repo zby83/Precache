@@ -1,0 +1,423 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Suggest;
+use Precache::ApplyDraft;
+use Precache::DiffBench;
+use Precache::PrecompPlan;
+
+# v0.23.0 —— C3/P4 余项：
+#   1) 一键写 adapter + META6（显式 --write opt-in，默认 dry-run 不碰磁盘）；
+#   2) 自动差分基准 / 耗时对比（precache-diff）；
+#   3) 只读消费 raku-pm precomp plan（raku-pm/precomp-plan v1）。
+
+my $tmp = $*TMPDIR.add("precache-wave2-c3-{$*PID}-" ~ now.floor);
+$tmp.mkdir(:parents);
+my $root-io = $?FILE.IO.parent.parent;
+my $exe = $*EXECUTABLE.Str;
+my $suggest-cli = $root-io.add('bin').add('precache-suggest').absolute.Str;
+my $diff-cli = $root-io.add('bin').add('precache-diff').absolute.Str;
+my $plan-cli = $root-io.add('bin').add('precache-plan').absolute.Str;
+
+sub rm-tree(IO::Path $d) {
+    return unless $d.e;
+    for $d.dir -> $c { $c.d ?? rm-tree($c) !! (try $c.unlink) }
+    try $d.rmdir;
+}
+END { try { rm-tree($tmp) }; }
+
+sub write-src(IO::Path $base, Str:D $rel, Str:D $code --> IO::Path) {
+    my $f = $base.add($rel);
+    my $dir = $f.parent;
+    my $cur = $base;
+    my @parts = $dir.relative($base).Str.subst('\\', '/', :g).split('/');
+    for @parts -> $part {
+        next unless $part.chars && $part ne '.';
+        $cur = $cur.add($part);
+        $cur.mkdir unless $cur.d;
+    }
+    $f.spurt($code, :enc('utf8'));
+    $f;
+}
+
+sub run-cli(Str:D $cli, *@args --> Hash) {
+    my $p = run $exe, $cli, |@args, :out, :err;
+    %( exitcode => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) );
+}
+
+# ---------------------------------------------------------------------------
+# 1) apply-suggestion 纯函数：dry-run / write / 保护 / 拒绝
+# ---------------------------------------------------------------------------
+sub mk-suggest(Bool:D :$ready = True, Str:D :$adapter-file = 'lib/Demo/PrecacheAdapter.rakumod', Str:D :$adapter-src = "unit module Demo::PrecacheAdapter;\n") {
+    my %s = ();
+    my %draft = ();
+    %draft<write_ready> = $ready;
+    my %prov = ();
+    %prov<Demo::PrecacheAdapter> = $adapter-file;
+    %draft<provides> = %prov;
+    my %d-pc = ();
+    %d-pc<mode> = 'eval';
+    %d-pc<entry> = 'Demo::NewApp';
+    %d-pc<preload> = ['lib/Demo/Foo.rakumod'];
+    my %prof = ();
+    %prof<app> = %( entry => 'bin/app' );
+    %d-pc<profiles> = %prof;
+    my %rp = ();
+    %rp<precache> = %d-pc;
+    %draft<raku-pm> = %rp;
+    %s<meta6_draft> = %draft;
+    my %pd = ();
+    %pd<adapter> = %( module => 'Demo::PrecacheAdapter', file => $adapter-file, source => $adapter-src );
+    %s<profiles_draft> = %pd;
+    %s;
+}
+
+my $p1 = $tmp.add('p1');
+$p1.mkdir;
+my Str $meta-before = q:to/JSON/;
+{
+  "name": "Demo",
+  "version": "0.1.0",
+  "keep-custom": { "nested": [1, 2] },
+  "provides": { "Demo::Foo": "lib/Demo/Foo.rakumod" },
+  "raku-pm": { "precache": { "mode": "eval", "entry": "Demo::App" } }
+}
+JSON
+write-src($p1, 'META6.json', $meta-before);
+
+my %sug = mk-suggest();
+my %dry = apply-suggestion(:root($p1.Str), :suggest(%sug));
+is %dry<status>, 'would_write', 'dry-run: 规划为 would_write';
+nok %dry<applied>, 'dry-run: applied=false';
+nok $p1.add('lib/Demo/PrecacheAdapter.rakumod').e, 'dry-run: 不创建 adapter 文件';
+is $p1.add('META6.json').slurp(:enc('utf8')), $meta-before, 'dry-run: META6.json 字节不变';
+nok $p1.add('META6.json.precache.bak').e, 'dry-run: 不创建备份';
+ok (%dry<changed_fields>).grep(* eq 'raku-pm.precache.preload').elems == 1, 'dry-run: 列出待改字段 preload';
+ok (%dry<changed_fields>).grep(* eq 'raku-pm.precache.profiles').elems == 1, 'dry-run: 列出待改字段 profiles';
+ok (%dry<changed_fields>).grep(* eq 'provides.Demo::PrecacheAdapter').elems == 1, 'dry-run: 列出待改字段 provides';
+ok (%dry<preserved_fields>).grep(* eq 'raku-pm.precache.entry').elems == 1, '已有 entry 保留（作者优先）';
+
+# 1b) 非 write_ready：--write 被拒，不写盘
+my %notready = mk-suggest(:ready(False));
+my %r-nr = apply-suggestion(:root($p1.Str), :suggest(%notready), :write);
+is %r-nr<status>, 'refused', 'not write_ready: --write 被拒';
+is %r-nr<reason>, 'not_write_ready', 'not write_ready: 明确 reason';
+nok %r-nr<applied>, 'not write_ready: 不 applied';
+nok $p1.add('lib/Demo/PrecacheAdapter.rakumod').e, 'not write_ready: 不写 adapter';
+is $p1.add('META6.json').slurp(:enc('utf8')), $meta-before, 'not write_ready: META6 不变';
+
+# 1c) 显式 --write：写 adapter + 合并 META6 + 备份
+my %w1 = apply-suggestion(:root($p1.Str), :suggest(%sug), :write);
+is %w1<status>, 'written', 'write: 写入成功';
+ok %w1<applied>, 'write: applied=true';
+is-deeply %w1<written_files>.List, ('lib/Demo/PrecacheAdapter.rakumod', 'META6.json').List, 'write: 写入列表';
+ok $p1.add('lib/Demo/PrecacheAdapter.rakumod').e, 'write: adapter 已创建';
+is $p1.add('lib/Demo/PrecacheAdapter.rakumod').slurp(:enc('utf8')), "unit module Demo::PrecacheAdapter;\n", 'write: adapter 内容正确';
+ok $p1.add('META6.json.precache.bak').e, 'write: 生成 META6 备份';
+is $p1.add('META6.json.precache.bak').slurp(:enc('utf8')), $meta-before, 'write: 备份是写入前内容';
+my %m1 = from-json($p1.add('META6.json').slurp(:enc('utf8')));
+is %m1<name>, 'Demo', 'merge: 保留 name';
+is %m1<keep-custom><nested>[1], 2, 'merge: 保留未知顶层字段';
+is %m1<provides><Demo::Foo>, 'lib/Demo/Foo.rakumod', 'merge: 保留已有 provides';
+is %m1<provides><Demo::PrecacheAdapter>, 'lib/Demo/PrecacheAdapter.rakumod', 'merge: 追加 adapter provides';
+is %m1<raku-pm><precache><mode>, 'eval', 'merge: 保留已有 mode';
+is %m1<raku-pm><precache><entry>, 'Demo::App', 'merge: 保留已有 entry';
+is-deeply %m1<raku-pm><precache><preload>.List, ('lib/Demo/Foo.rakumod',).List, 'merge: 写入 preload';
+is %m1<raku-pm><precache><profiles><app><entry>, 'bin/app', 'merge: 写入 profile app';
+
+# 1d) 二次写入幂等
+my %w2 = apply-suggestion(:root($p1.Str), :suggest(%sug), :write);
+is %w2<status>, 'unchanged', 'write 幂等：第二次 unchanged';
+nok %w2<applied>, 'write 幂等：applied=false';
+is-deeply %w2<changed_fields>.List, ().List, 'write 幂等：changed_fields 为空';
+
+# 1e) adapter 已存在且不同：默认拒绝，force 才覆盖并备份
+my %sug-diff = mk-suggest(:adapter-src("unit module Demo::PrecacheAdapter;\n# changed\n"));
+my %r-conf = apply-suggestion(:root($p1.Str), :suggest(%sug-diff), :write);
+is %r-conf<status>, 'refused', 'adapter 冲突：默认拒绝';
+is %r-conf<reason>, 'adapter_exists', 'adapter 冲突：reason=adapter_exists';
+is $p1.add('lib/Demo/PrecacheAdapter.rakumod').slurp(:enc('utf8')), "unit module Demo::PrecacheAdapter;\n", 'adapter 冲突：原文件不变';
+my %r-force = apply-suggestion(:root($p1.Str), :suggest(%sug-diff), :write, :force);
+is %r-force<status>, 'written', 'adapter 冲突：force 覆盖';
+is $p1.add('lib/Demo/PrecacheAdapter.rakumod').slurp(:enc('utf8')), "unit module Demo::PrecacheAdapter;\n# changed\n", 'adapter force：新内容';
+ok $p1.add('lib/Demo/PrecacheAdapter.rakumod.precache.bak').e, 'adapter force：备份原文件';
+
+# 1f) 不安全路径拒绝
+my %sug-evil = mk-suggest(:adapter-file('../evil.rakumod'));
+my %r-evil = apply-suggestion(:root($p1.Str), :suggest(%sug-evil), :write, :force);
+is %r-evil<status>, 'refused', '不安全路径：拒绝';
+is %r-evil<reason>, 'adapter_draft_missing_or_unsafe', '不安全路径：reason';
+nok $tmp.add('evil.rakumod').e, '不安全路径：未写出根目录';
+
+# 1g) provides 冲突：默认拒绝；force 覆盖
+my $p2 = $tmp.add('p2');
+$p2.mkdir;
+write-src($p2, 'META6.json', q:to/JSON/);
+{ "name": "Demo2", "version": "0.1.0", "provides": { "Demo::PrecacheAdapter": "lib/Old.rakumod" } }
+JSON
+my %sug-p2 = mk-suggest(:ready(True));
+my %r-pc = apply-suggestion(:root($p2.Str), :suggest(%sug-p2), :write);
+is %r-pc<status>, 'refused', 'provides 冲突：默认拒绝';
+is %r-pc<reason>, 'meta6_conflicts', 'provides 冲突：reason=meta6_conflicts';
+nok $p2.add('lib/Demo/PrecacheAdapter.rakumod').e, 'provides 冲突：不写 adapter';
+my %r-pc2 = apply-suggestion(:root($p2.Str), :suggest(%sug-p2), :write, :force);
+is %r-pc2<status>, 'written', 'provides 冲突：force 可写';
+my %m2 = from-json($p2.add('META6.json').slurp(:enc('utf8')));
+is %m2<provides><Demo::PrecacheAdapter>, 'lib/Demo/PrecacheAdapter.rakumod', 'provides force：已更新';
+
+# 1h) META6 缺失 / 不合法：拒绝
+my $p3 = $tmp.add('p3');
+$p3.mkdir;
+my %r-nometa = apply-suggestion(:root($p3.Str), :suggest(%sug), :write);
+is %r-nometa<status>, 'refused', 'META6 缺失：拒绝';
+is %r-nometa<reason>, 'meta6_missing', 'META6 缺失：reason';
+write-src($p3, 'META6.json', '{ not json');
+my %r-bad = apply-suggestion(:root($p3.Str), :suggest(%sug), :write);
+is %r-bad<status>, 'refused', 'META6 非法：拒绝';
+is %r-bad<reason>, 'meta6_invalid', 'META6 非法：reason';
+
+# ---------------------------------------------------------------------------
+# 2) 端到端：project 扫描 → 建议 → 写入 → 差分对比
+# ---------------------------------------------------------------------------
+my $proj = $tmp.add('e2e-proj');
+$proj.mkdir;
+write-src($proj, 'META6.json', q:to/JSON/);
+{
+  "name": "Demo",
+  "version": "0.1.0",
+  "provides": {
+    "Demo::Foo": "lib/Demo/Foo.rakumod",
+    "Demo::Bar": "lib/Demo/Bar.rakumod"
+  },
+  "bin": [ "bin/app1" ],
+  "custom-keep": "yes"
+}
+JSON
+write-src($proj, 'lib/Demo/Foo.rakumod', q:to/RAKU/);
+unit module Demo::Foo;
+our sub foo-val() is export { 1 }
+RAKU
+write-src($proj, 'lib/Demo/Bar.rakumod', q:to/RAKU/);
+unit module Demo::Bar;
+use Demo::Foo;
+our sub bar-val() is export { Demo::Foo::foo-val() + 1 }
+RAKU
+write-src($proj, 'bin/app1', q:to/RAKU/);
+use Demo::Bar;
+say Demo::Bar::bar-val();
+RAKU
+
+my $meta-e2e-before = $proj.add('META6.json').slurp(:enc('utf8'));
+my %eg = suggest-profile(:root($proj.Str), :entries(('bin/app1',)));
+is %eg<schema>, 'precache-suggest-1', 'e2e: suggest schema';
+is %eg<profiles_draft><adapter><file>, 'lib/Demo/PrecacheAdapter.rakumod', 'e2e: 建议 adapter 路径';
+is %eg<apply_draft><status>, 'would_write', 'e2e: suggest 默认只给 would_write';
+nok $proj.add('lib/Demo/PrecacheAdapter.rakumod').e, 'e2e: 默认扫描不写文件';
+is $proj.add('META6.json').slurp(:enc('utf8')), $meta-e2e-before, 'e2e: 默认扫描不改 META6';
+ok %eg<meta6_draft><write_ready>, 'e2e: 静态入口 confidence=certain => write_ready';
+
+my %ew = suggest-profile(:root($proj.Str), :entries(('bin/app1',)), :write);
+is %ew<apply_draft><status>, 'written', 'e2e: --write 真正落盘';
+ok $proj.add('lib/Demo/PrecacheAdapter.rakumod').e, 'e2e: adapter 已写';
+my %em = from-json($proj.add('META6.json').slurp(:enc('utf8')));
+is %em<custom-keep>, 'yes', 'e2e: 保留真实项目自定义字段';
+ok %em<provides><Demo::PrecacheAdapter>:exists, 'e2e: META6 写入 adapter provides';
+ok %em<raku-pm><precache>:exists, 'e2e: META6 写入 raku-pm.precache';
+ok $proj.add('META6.json.precache.bak').e, 'e2e: 生成备份';
+my $chk = run $exe, '-I' ~ $proj.add('lib').Str, '-c', $proj.add('lib/Demo/PrecacheAdapter.rakumod').Str, :out, :err;
+is $chk.exitcode, 0, 'e2e: 生成的 adapter 可编译';
+
+# CLI --write 同样受控：--json 输出含 apply_draft；未 write_ready 时 exit 1
+my $proj-cli = $tmp.add('e2e-cli');
+rm-tree($proj-cli);
+$proj-cli.mkdir;
+write-src($proj-cli, 'META6.json', q:to/JSON/);
+{ "name": "Demo", "version": "0.1.0", "provides": { "Demo::Foo": "lib/Demo/Foo.rakumod" }, "bin": [ "bin/app1" ] }
+JSON
+write-src($proj-cli, 'lib/Demo/Foo.rakumod', q:to/RAKU/);
+unit module Demo::Foo;
+our sub foo-val() is export { 1 }
+RAKU
+write-src($proj-cli, 'bin/app1', q:to/RAKU/);
+use Demo::Foo;
+say Demo::Foo::foo-val();
+RAKU
+my %cg = run-cli($suggest-cli, '--root=' ~ $proj-cli.Str, '--entry=bin/app1', '--json');
+is %cg<exitcode>, 0, 'e2e CLI: 默认扫描 exit 0';
+my %cg-json = from-json(%cg<out>);
+nok %cg-json<apply_draft><applied>, 'e2e CLI: 默认不写盘';
+nok $proj-cli.add('lib/Demo/PrecacheAdapter.rakumod').e, 'e2e CLI: 默认无 adapter 文件';
+my %cw = run-cli($suggest-cli, '--root=' ~ $proj-cli.Str, '--entry=bin/app1', '--write', '--json');
+is %cw<exitcode>, 0, 'e2e CLI: --write exit 0';
+my %cw-json = from-json(%cw<out>);
+ok %cw-json<apply_draft><applied>, 'e2e CLI: --write 已应用';
+ok $proj-cli.add('lib/Demo/PrecacheAdapter.rakumod').e, 'e2e CLI: adapter 已落盘';
+
+# 自动差分基准：project 入口直跑 vs 同一命令（验证等价性+耗时+模块数）
+my Str $entry-cmd = "raku -I{$proj-cli.add('lib').Str} {$proj-cli.add('bin/app1').Str}";
+my %db = diff-bench(:base($entry-cmd), :new($entry-cmd), :samples(1), :warmup(0), :cwd($proj-cli.Str));
+is %db<schema>, 'precache-diffbench-1', 'diff: schema';
+ok %db<ok>, 'diff: identical 命令 ok';
+ok %db<equivalence><identical>, 'diff: stdout/stderr/exit 等价';
+ok %db<base><stats><median_ms> >= 0, 'diff: 有 baseline 耗时';
+ok %db<new><stats><median_ms> >= 0, 'diff: 有 candidate 耗时';
+ok %db<modules><base><module_files> >= 1, 'diff: 计到项目模块加载数 >= 1';
+is %db<verdict>, 'unchanged', 'diff: 同命令 verdict=unchanged';
+
+# diff 输出不一致 -> ok=false, verdict=failed；--assert exit 1
+my $s-a = write-src($tmp, 'a.raku', 'say "same";');
+my $s-b = write-src($tmp, 'b.raku', 'say "other";');
+my %bad = diff-bench(:base("$exe {$s-a.Str}"), :new("$exe {$s-b.Str}"), :samples(1), :warmup(0));
+nok %bad<ok>, 'diff mismatch: ok=false';
+is %bad<verdict>, 'failed', 'diff mismatch: verdict=failed';
+nok %bad<equivalence><stdout>, 'diff mismatch: stdout 不等价';
+my %dcl = run-cli($diff-cli, '--base=' ~ $exe ~ ' ' ~ $s-a.Str, '--new=' ~ $exe ~ ' ' ~ $s-b.Str,
+                  '--samples=1', '--warmup=0', '--assert', '--json');
+is %dcl<exitcode>, 1, 'diff CLI: --assert 不一致 exit 1';
+my %dcl-ok = run-cli($diff-cli, '--base=' ~ $exe ~ ' ' ~ $s-a.Str, '--new=' ~ $exe ~ ' ' ~ $s-a.Str,
+                     '--samples=1', '--warmup=0', '--assert', '--json');
+is %dcl-ok<exitcode>, 0, 'diff CLI: --assert 一致 exit 0';
+is-deeply split-argv(q{raku -e "say 'hi'" 'x y'}).List, ('raku', '-e', "say 'hi'", 'x y').List, 'split-argv 保留引号内空格';
+is-deeply split-argv('').List, ().List, 'split-argv 空串';
+
+# ---------------------------------------------------------------------------
+# 3) 只读消费 raku-pm precomp plan（v1）
+# ---------------------------------------------------------------------------
+sub mk-plan(Hash:D :$over = {}) {
+    my %bin0 = ( name => 'app', source => 'bin/app' );
+    my %p = %(
+        schema => 'raku-pm/precomp-plan',
+        schema_version => 1,
+        command => 'precomp plan',
+        ok => True,
+        exit_code => 0,
+        error => '',
+        tool => %( name => 'raku-pm', version => '1.18.0' ),
+        source => %( kind => 'directory', path => 'C:/tmp/demo', name => 'Demo', version => '0.1.0', auth => '' ),
+        request => %( mode => 'auto', version => '', from_suggest => 'C:/tmp/suggest.json' ),
+        plan => %(
+            entry => 'Demo::CLI', req_mode => 'auto', isolation => 'auto',
+            modules => ['Demo::CLI', 'Demo::Core'],
+            preload => ['Demo::Core'],
+            provides => %( 'Demo::CLI' => 'lib/Demo/CLI.rakumod', 'Demo::Core' => 'lib/Demo/Core.rakumod' ),
+            bins => [ %bin0 ],
+            profiles => %( cli => %( entry => 'Demo::CLI' ) ),
+            warmup => [], warmup_code => '', warnings => [],
+        ),
+        suggestions => %(
+            consumed => True, source => 'C:/tmp/suggest.json', schema => 'precache-suggest-1',
+            confidence => 'certain',
+            draft => %( write_ready => True, provides => %( 'Demo::CLI::PrecacheAdapter' => 'lib/Demo/CLI/PrecacheAdapter.rakumod' ), precache => %( mode => 'eval' ) ),
+            applied_fields => ['provides.Demo::CLI::PrecacheAdapter', 'raku-pm.precache.mode'],
+            warnings => ['w1'],
+        ),
+        writes => [],
+        warnings => [],
+    );
+    for $over.keys -> $k { %p{$k} = $over{$k} }
+    %p;
+}
+
+my %pv = consume-precomp-plan(:json(to-json(mk-plan())));
+ok %pv<ok>, 'plan: 合法 plan ok=true';
+ok %pv<valid>, 'plan: valid=true';
+is %pv<schema>, 'precache-plan-1', 'plan: view schema';
+is %pv<source_plan_schema>, 'raku-pm/precomp-plan', 'plan: 来源 schema';
+is %pv<source_plan_version>, 1, 'plan: 来源版本';
+ok %pv<writes_empty>, 'plan: writes=[] 只读声明为真';
+is %pv<plan><bins>[0].<name>, 'app', 'plan: bins 对象保留';
+my %prof0 = %pv<plan><profiles>;
+is %prof0<cli><entry>, 'Demo::CLI', 'plan: profiles 对象保留';
+is-deeply %pv<suggestions><applied_fields>.List, ('provides.Demo::CLI::PrecacheAdapter', 'raku-pm.precache.mode').List, 'plan: applied_fields';
+is %pv<next_step>, 'precache-suggest --write', 'plan: next_step 提示写建议';
+ok %pv<checks><suggestions_consumed>, 'plan: checks suggestions_consumed';
+
+my %p-bad-schema = consume-precomp-plan(:json(to-json(mk-plan(:over(%( schema => 'other/plan' ))))));
+nok %p-bad-schema<ok>, 'plan: schema 不符 ok=false';
+nok %p-bad-schema<valid>, 'plan: schema 不符 valid=false';
+like %p-bad-schema<error>, /schema/, 'plan: schema 不符 error 明确';
+
+my %p-ver2 = consume-precomp-plan(:json(to-json(mk-plan(:over(%( schema_version => 2 ))))));
+nok %p-ver2<ok>, 'plan: version 2 不支持';
+is %p-ver2<error>, 'unsupported_schema_version', 'plan: version 2 error';
+
+my %p-json = consume-precomp-plan(:json('{ not json'));
+nok %p-json<ok>, 'plan: 非法 JSON ok=false';
+is %p-json<error>, 'invalid_json_or_not_object', 'plan: 非法 JSON error';
+
+my %p-writes = consume-precomp-plan(:json(to-json(mk-plan(:over(%( writes => [%( op => 'install' )] ))))));
+nok %p-writes<valid>, 'plan: writes 非空 valid=false（违反只读保证）';
+nok %p-writes<ok>, 'plan: writes 非空 ok=false';
+is %p-writes<error>, 'writes_non_empty', 'plan: writes 非空 error';
+nok %p-writes<writes_empty>, 'plan: writes 非空 writes_empty=false';
+ok %p-writes<warnings>.grep({ $_ ~~ /writes/ }).elems >= 1, 'plan: writes 非空给出警告';
+
+my %p-extra = consume-precomp-plan(:json(to-json(mk-plan(:over(%( future_field => 123 ))))));
+ok %p-extra<valid>, 'plan: 未知字段不影响 valid';
+ok %p-extra<ignored_fields>.grep(* eq 'future_field').elems == 1, 'plan: 未知字段记录 ignored_fields';
+
+# 3b) 调用 raku-pm（fake，只读）：验证 argv 契约与不修改项目
+my $fake-dir = $tmp.add('fake-pm');
+$fake-dir.mkdir;
+my $args-file = $tmp.add('fake-pm-args.json');
+my $fake-src = q:to/RAKU/;
+use JSON::Fast;
+spurt('__ARGS_FILE__', to-json(@*ARGS.List), :enc('utf8'));
+say to-json({ "schema" => "raku-pm/precomp-plan", "schema_version" => 1, "command" => "precomp plan",
+  "ok" => True, "exit_code" => 0, "error" => "",
+  "tool" => { "name" => "raku-pm", "version" => "1.18.0" },
+  "source" => { "kind" => "directory", "path" => "__FAKE_DIR__", "name" => "Demo", "version" => "0.1.0", "auth" => "" },
+  "request" => { "mode" => "auto", "version" => "", "from_suggest" => "x" },
+  "plan" => { "entry" => "Demo::CLI", "req_mode" => "auto", "isolation" => "auto", "modules" => ["Demo::CLI"],
+              "preload" => [], "provides" => { "Demo::CLI" => "lib/Demo/CLI.rakumod" },
+              "bins" => [ { "name" => "app", "source" => "bin/app" } ],
+              "profiles" => { "cli" => { "entry" => "Demo::CLI" } }, "warmup" => [], "warmup_code" => "", "warnings" => [] },
+  "suggestions" => { "consumed" => True, "source" => "x", "schema" => "precache-suggest-1", "confidence" => "certain",
+                     "draft" => { "write_ready" => True, "provides" => {}, "precache" => { "mode" => "eval" } },
+                     "applied_fields" => [ "raku-pm.precache.mode" ], "warnings" => [] },
+  "writes" => [], "warnings" => [] }, :sorted-keys);
+RAKU
+$fake-src = $fake-src.subst('__ARGS_FILE__', $args-file.Str.subst('\\', '/', :g))
+                   .subst('__FAKE_DIR__', $fake-dir.Str.subst('\\', '/', :g));
+my $fake = write-src($tmp, 'fake-raku-pm.raku', $fake-src);
+write-src($fake-dir, 'META6.json', q:to/JSON/);
+{ "name": "Demo", "version": "0.1.0", "provides": { "Demo::CLI": "lib/Demo/CLI.rakumod" } }
+JSON
+my $fake-meta-before = $fake-dir.add('META6.json').slurp(:enc('utf8'));
+
+my %rpc = run-precomp-plan(:root($fake-dir.Str), :raku-pm($fake.Str), :from-suggest('C:/tmp/suggest.json'));
+ok %rpc<ok>, 'run-precomp-plan: ok';
+ok %rpc<invocation><spawned>, 'run-precomp-plan: spawned';
+is %rpc<invocation><exit_code>, 0, 'run-precomp-plan: exit 0';
+ok %rpc<invocation><argv>.grep(* eq 'precomp').elems == 1, 'run-precomp-plan: argv 含 precomp';
+ok %rpc<invocation><argv>.grep(* eq 'plan').elems == 1, 'run-precomp-plan: argv 含 plan';
+ok %rpc<invocation><argv>.grep(* eq '--json').elems == 1, 'run-precomp-plan: argv 含 --json';
+ok %rpc<invocation><argv>.grep(* eq '--from-suggest=C:/tmp/suggest.json').elems == 1, 'run-precomp-plan: argv 含 --from-suggest';
+ok $args-file.f, 'fake raku-pm: 被调用并记录 argv';
+my @fargs = from-json($args-file.slurp(:enc('utf8')));
+ok @fargs.grep(* eq '--json').elems == 1, 'fake raku-pm: 收到 --json';
+is $fake-dir.add('META6.json').slurp(:enc('utf8')), $fake-meta-before, 'fake raku-pm: 项目 META6 未被修改（只读）';
+
+# CLI --file 消费
+my $plan-file = $tmp.add('plan.json');
+$plan-file.spurt(to-json(mk-plan()), :enc('utf8'));
+my %pcl = run-cli($plan-cli, '--file=' ~ $plan-file.Str, '--json');
+is %pcl<exitcode>, 0, 'precache-plan CLI: --file exit 0';
+my %pcl-json = from-json(%pcl<out>);
+is %pcl-json<schema>, 'precache-plan-1', 'precache-plan CLI: JSON schema';
+ok %pcl-json<ok>, 'precache-plan CLI: ok';
+
+# CLI 调 fake raku-pm
+my %pcl-run = run-cli($plan-cli, $fake-dir.Str, '--raku-pm=' ~ $fake.Str, '--json');
+is %pcl-run<exitcode>, 0, 'precache-plan CLI: 调 raku-pm exit 0';
+my %pcl-run-json = from-json(%pcl-run<out>);
+ok %pcl-run-json<ok>, 'precache-plan CLI: 调 raku-pm ok';
+ok %pcl-run-json<invocation><spawned>, 'precache-plan CLI: invocation recorded';
+
+# 缺失 plan 文件 -> 结构化错误 exit 1
+my %pcl-miss = run-cli($plan-cli, '--file=' ~ $tmp.add('nope.json').Str, '--json');
+is %pcl-miss<exitcode>, 1, 'precache-plan CLI: 文件缺失 exit 1';
+my %pcl-miss-json = from-json(%pcl-miss<out>);
+nok %pcl-miss-json<ok>, 'precache-plan CLI: 文件缺失 ok=false';
+
+done-testing;

@@ -1,0 +1,129 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-diff —— P4 余项：自动差分基准 / 耗时对比
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use JSON::Fast;
+use Precache::DiffBench;
+use Precache::Contract;
+use Precache::Redact;
+
+sub usage(--> Nil) {
+    print qq:to/HELP/;
+    precache-diff — 自动差分基准：输出等价性 + 耗时 + 加载模块数对比
+
+    用法：
+      precache-diff --base='CMD' --new='CMD'
+                    [--cwd=DIR] [--samples=3] [--warmup=1] [--timeout=60]
+                    [--max-regression-pct=10] [--improvement-pct=5]
+                    [--base-label=base] [--new-label=new]
+                    [--assert] [--json] [--redact]
+
+    说明：
+      --base='CMD'       基线命令（引号感知拆分为 argv；不展开变量/通配符）
+      --new='CMD'        候选命令（同上）
+      --cwd=DIR          执行目录（默认当前目录）
+      --samples=N        采样次数（默认 3；每边各 N 次，交错执行）
+      --warmup=N         预热次数（默认 1）
+      --timeout=SEC      单次命令超时（默认 60s；超时 kill 并判定 failed）
+      --max-regression-pct=P  候选 median 高于基线超过 P% 即 verdict=regressed（默认 10）
+      --improvement-pct=P     候选 median 低于基线超过 P% 即 verdict=improved（默认 5）
+      --assert           门禁：输出不等价或 regressed 时 exit 1
+      --json             机器可读 JSON（schema=precache-diffbench-1）
+      --redact           脱敏输出路径/用户目录（JSON 与文本预览）
+      -h, --help         帮助
+
+    输出比较：
+      stdout / stderr / exit_code 逐字节/数值一致，且每次采样自洽（无抖动）才 identical=true；
+      另用 RAKUDO_MODULE_DEBUG=1 各采一次模块加载数（module_files / load_events）。
+    HELP
+}
+
+sub quote-arg(Str:D $s --> Str:D) {
+    return $s if $s.chars && $s !~~ / <[ \s ' " ]> /;
+    "'" ~ $s.subst("'", "'\\''", :g) ~ "'";
+}
+
+my Str $base = '';
+my Str $new = '';
+my Str $cwd = '';
+my Int $samples = 3;
+my Int $warmup = 1;
+my Num $timeout = 60e0;
+my Num $max-regression-pct = 10e0;
+my Num $improvement-pct = 5e0;
+my Str $base-label = 'base';
+my Str $new-label = 'new';
+my Bool $assert = False;
+my Bool $as-json = False;
+my Bool $redact = False;
+
+for @*ARGS -> $a {
+    given $a {
+        when '--assert' { $assert = True }
+        when '--json' { $as-json = True }
+        when '--redact' { $redact = True }
+        when '--help' | '-h' { usage(); exit 0 }
+        when /^ '--base=' (.+) $/ { $base = ~$0 }
+        when /^ '--new=' (.+) $/ { $new = ~$0 }
+        when /^ '--cwd=' (.+) $/ { $cwd = ~$0 }
+        when /^ '--samples=' (\d+) $/ { $samples = +$0 }
+        when /^ '--warmup=' (\d+) $/ { $warmup = +$0 }
+        when /^ '--timeout=' (.+) $/ { $timeout = +$0 }
+        when /^ '--max-regression-pct=' (.+) $/ { $max-regression-pct = +$0 }
+        when /^ '--improvement-pct=' (.+) $/ { $improvement-pct = +$0 }
+        when /^ '--base-label=' (.+) $/ { $base-label = ~$0 }
+        when /^ '--new-label=' (.+) $/ { $new-label = ~$0 }
+        default {
+            note "precache-diff: 未知参数 $_";
+            usage();
+            exit 2;
+        }
+    }
+}
+
+if !$base.chars || !$new.chars {
+    note "precache-diff: 需要 --base='CMD' 与 --new='CMD'";
+    usage();
+    exit 2;
+}
+
+my $res = diff-bench(:$base, :new($new), :$cwd, :$samples, :$warmup, :$timeout,
+                     :$max-regression-pct, :$improvement-pct,
+                     :$base-label, :$new-label, :$redact);
+my $out = contract-json($res);
+$out = redact-json($out) if $redact;
+
+if $as-json {
+    say to-json($out, :sorted-keys);
+}
+else {
+    say "precache-diff: {$res<base_label>} vs {$res<new_label>}";
+    say "  base: {$res<base><stats><median_ms>} ms (median, p95 {$res<base><stats><p95_ms>} ms, n={$res<base><stats><samples>})";
+    say "  new : {$res<new><stats><median_ms>} ms (median, p95 {$res<new><stats><p95_ms>} ms, n={$res<new><stats><samples>})";
+    say "  delta: {$res<delta_ms>} ms ({$res<delta_pct>}%), speedup={$res<speedup>}";
+    say "  equivalence: identical={$res<equivalence><identical> ?? 'yes' !! 'no'}"
+      ~ " stdout={$res<equivalence><stdout> ?? 'same' !! 'DIFF'}"
+      ~ " stderr={$res<equivalence><stderr> ?? 'same' !! 'DIFF'}"
+      ~ " exit={$res<equivalence><exit> ?? 'same' !! 'DIFF'}"
+      ~ ((@($res<equivalence><mismatches>).elems) ?? " mismatches=[" ~ @($res<equivalence><mismatches>).join(',') ~ "]" !! '');
+    say "  modules: files {$res<modules><base><module_files>} -> {$res<modules><new><module_files>}"
+      ~ " (delta {$res<modules><delta_files>}), events {$res<modules><base><load_events>} -> {$res<modules><new><load_events>}";
+    say "  verdict: {$res<verdict>}  passed={$res<passed> ?? 'yes' !! 'no'}"
+      ~ ((%($res<reason> // '')).chars ?? " reason={$res<reason>}" !! '');
+    if !$res<equivalence><identical> {
+        say "  base_stdout_preview: {$res<equivalence><preview><base_stdout>}";
+        say "  new_stdout_preview : {$res<equivalence><preview><new_stdout>}";
+        say "  base_stderr_preview: {$res<equivalence><preview><base_stderr>}";
+        say "  new_stderr_preview : {$res<equivalence><preview><new_stderr>}";
+    }
+    if $res<reason> eq 'spawn_failed' {
+        say "  hint: 命令无法启动（argv[0] 不在 PATH？）";
+    }
+}
+
+if $assert {
+    exit 1 unless $res<passed>;
+}
+exit($res<ok> ?? 0 !! 1);

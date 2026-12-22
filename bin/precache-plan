@@ -1,0 +1,123 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-plan —— P4 余项：只读消费 `raku-pm precomp plan`（v1 契约）
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use JSON::Fast;
+use Precache::PrecompPlan;
+use Precache::Contract;
+use Precache::Redact;
+
+sub usage(--> Nil) {
+    print qq:to/HELP/;
+    precache-plan — 只读消费 `raku-pm precomp plan` 输出（raku-pm/precomp-plan v1）
+
+    用法：
+      precache-plan [DIR] [--raku-pm=PATH] [--from-suggest=FILE]
+                    [--mode=MODE] [--version=X] [--json] [--redact]
+      precache-plan --file=PLAN.json [--json] [--redact]
+
+    说明：
+      默认调用：raku-pm precomp plan <DIR> --json [--mode=..] [--version=..] [--from-suggest=..]
+      --file=PLAN.json   不调用 raku-pm，直接消费已保存的 plan JSON
+      --raku-pm=PATH     显式指定 raku-pm CLI（或 .raku 脚本；默认 PRECACHE_RAKU_PM / PATH）
+      --from-suggest=F   原样透传给 raku-pm precomp plan（通常是 precache-suggest --out 的文件）
+      --json             输出机器可读 JSON（schema=precache-plan-1）
+      --redact           脱敏路径输出
+      -h, --help         帮助
+
+    只读保证：
+      本命令不修改 META6.json 或项目文件；plan 里的 writes 必须为空，否则 valid=false。
+      真正落盘请显式执行 `precache-suggest --write`（见 docs/WORKER-PROFILE-CONTRACT.md 同批的 P4 文档）。
+    HELP
+}
+
+my Str $root = '.';
+my Str $raku-pm = '';
+my Str $from-suggest = '';
+my Str $mode = '';
+my Str $version = '';
+my Str $file = '';
+my Bool $as-json = False;
+my Bool $redact = False;
+
+for @*ARGS -> $a {
+    given $a {
+        when '--json' { $as-json = True }
+        when '--redact' { $redact = True }
+        when '--help' | '-h' { usage(); exit 0 }
+        when /^ '--raku-pm=' (.+) $/ { $raku-pm = ~$0 }
+        when /^ '--from-suggest=' (.+) $/ { $from-suggest = ~$0 }
+        when /^ '--mode=' (.+) $/ { $mode = ~$0 }
+        when /^ '--version=' (.+) $/ { $version = ~$0 }
+        when /^ '--file=' (.+) $/ { $file = ~$0 }
+        when /^ '-' / {
+            note "precache-plan: 未知参数 $_";
+            usage();
+            exit 2;
+        }
+        default { $root = ~$a }
+    }
+}
+
+my %res;
+if $file.chars {
+    if $file.IO.f {
+    %res = consume-precomp-plan(:json($file.IO.slurp(:enc('utf8'))));
+}
+else {
+    my %err = %(
+        schema => 'precache-plan-1', kind => 'precomp-plan-view',
+        ok => False, valid => False,
+        error => "plan_file_not_found: $file",
+        source_plan_schema => '', source_plan_version => 0,
+        source => %(), request => %(), plan => %(), suggestions => %(),
+        writes => (), writes_empty => False, ignored_fields => (),
+        warnings => ('plan 文件不存在',), checks => %(), next_step => 'fix_error',
+        invocation => Nil,
+    );
+    %res = %err;
+}
+}
+else {
+    %res = run-precomp-plan(:$root, :$raku-pm, :$mode, :$version, :$from-suggest);
+}
+
+my $out = contract-json(%res);
+$out = redact-json($out) if $redact;
+
+if $as-json {
+    say to-json($out, :sorted-keys);
+}
+else {
+    my Str $ok = %res<ok> ?? 'yes' !! 'no';
+    say "precache-plan: ok=$ok valid={%res<valid> ?? 'yes' !! 'no'}"
+      ~ ((%res<error> // '').chars ?? " error={%res<error>}" !! '');
+    say "  source_plan: {%res<source_plan_schema>} v{%res<source_plan_version>}";
+    if %res<plan> ~~ Hash && %(%res<plan>).elems {
+        my %p = %res<plan>;
+        say "  plan: entry={%p<entry> // '-'} mode={%p<req_mode> // '-'} isolation={%p<isolation> // '-'}";
+        say "        modules=" ~ @(%p<modules> // ()).elems
+          ~ " preload=" ~ @(%p<preload> // ()).elems
+          ~ " profiles=" ~ %(%p<profiles> // %()).keys.sort.join(',');
+        for @(%p<preload> // ()) -> $m { say "        preload: {$m}" }
+        for @(%p<warnings> // ()) -> $w { say "        plan-warning: {$w}" }
+    }
+    if %res<suggestions> ~~ Hash && %(%res<suggestions>).elems {
+        my %s = %res<suggestions>;
+        say "  suggestions: consumed={%s<consumed> ?? 'yes' !! 'no'} confidence={%s<confidence> // '-'}"
+          ~ " write_ready={%s<draft><write_ready> ?? 'yes' !! 'no'}";
+        my @af = @(%s<applied_fields> // ());
+        say "        applied_fields=" ~ (@af.elems ?? @af.join(', ') !! '(none)');
+    }
+    say "  writes_empty={%res<writes_empty> ?? 'yes' !! 'no'} next_step={%res<next_step>}";
+    for @(%res<ignored_fields> // ()) -> $f { say "  ignored_field: {$f}" }
+    for @(%res<warnings> // ()) -> $w { say "  warning: {$w}" }
+    if %res<invocation> ~~ Hash {
+        my %inv = %res<invocation>;
+        say "  invocation: exit={%inv<exit_code>} spawned={%inv<spawned> ?? 'yes' !! 'no'}";
+    }
+}
+
+exit(%res<ok> ?? 0 !! 1);
