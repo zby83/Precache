@@ -1,0 +1,142 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Watch;
+use Precache::Watch::InotifyParser;
+
+# 0.21.0 —— P3 余项：真 OS 文件监听（Windows ReadDirectoryChangesW + Linux inotify 分支 + poll 降级）。
+
+my $dir = $*TMPDIR.add("precache-watch-{$*PID}");
+$dir.mkdir;
+($dir.add('lib')).mkdir;
+sub rm-all(IO::Path $d) {
+    for $d.dir -> $e { if $e.d { rm-all($e) } else { try $e.unlink } }
+    try $d.rmdir;
+}
+
+# ---- 1. 后端解析 ----
+is platform-backend(), ($*DISTRO.is-win ?? 'windows' !! ($*DISTRO.name.lc.starts-with("linux") ?? 'inotify' !! 'poll')), 'platform-backend 与平台一致';
+is resolve-backend(backend => 'poll'), 'poll', 'resolve poll';
+is resolve-backend(backend => 'os'), platform-backend(), 'resolve os → 平台原生';
+is resolve-backend(backend => 'auto'), platform-backend(), 'resolve auto → 平台原生';
+is resolve-backend(backend => 'bogus'), platform-backend(), '未知后端 → 平台原生';
+
+# ---- 2. inotify 缓冲区解析（纯函数，Windows 上也覆盖 Linux 分支解析） ----
+sub push-u32(@b, uint32 $v) {
+    @b.push: ($v +& 0xff).Int;
+    @b.push: (($v +> 8) +& 0xff).Int;
+    @b.push: (($v +> 16) +& 0xff).Int;
+    @b.push: (($v +> 24) +& 0xff).Int;
+}
+sub ino-raw(@b, int $wd, uint32 $mask, Str $name) {
+    my $nb = $name.encode('utf-8');
+    my @name-bytes = $nb.list;
+    my int $len = @name-bytes.elems + 1;
+    my int $padded = (($len + 15) div 16) * 16;
+    push-u32(@b, $wd);
+    push-u32(@b, $mask);
+    push-u32(@b, 0);
+    push-u32(@b, $padded);
+    @b.push: $_ for @name-bytes;
+    @b.push: 0 for 1 .. ($padded - @name-bytes.elems);
+}
+my @raw;
+ino-raw(@raw, 1, 0x100, 'Foo.rakumod');          # IN_CREATE
+ino-raw(@raw, 1, 0x2, 'Bar.rakumod');            # IN_MODIFY
+ino-raw(@raw, 1, 0x200, 'Old.rakumod');          # IN_DELETE
+ino-raw(@raw, 1, 0x00000100 +| 0x04000000, 'NewDir');  # IN_CREATE|IN_ISDIR
+my @ev = parse-inotify-buffer(Buf.new(@raw), :wd-map(%( 1 => '/proj/lib' )));
+is @ev.elems, 4, 'inotify 解析 4 个事件';
+is @ev[0]<kind>, 'added', 'IN_CREATE → added';
+is @ev[0]<name>, 'Foo.rakumod', 'inotify name 去 NUL';
+is @ev[0]<path>, '/proj/lib/Foo.rakumod', 'inotify path 拼接';
+is @ev[1]<kind>, 'modified', 'IN_MODIFY → modified';
+is @ev[2]<kind>, 'removed', 'IN_DELETE → removed';
+is @ev[3]<is_dir>, True, 'IN_ISDIR 标记目录';
+is @ev[3]<name>, 'NewDir', '目录事件名';
+my @empty = parse-inotify-buffer(Buf.new);
+is @empty.elems, 0, '空缓冲区不报错';
+
+# ---- 3. Windows 原生 ReadDirectoryChangesW（仅 Windows） ----
+if $*DISTRO.is-win {
+    my %h = watch-start(root => $dir.Str, backend => 'windows', debounce-ms => 120);
+    is %h<backend>, 'windows', 'Windows 后端原生启动';
+    is %h<fallback_reason>, '', '无降级原因';
+    my $f = $dir.add('lib/Foo.rakumod');
+    start { sleep 0.5; $f.spurt("unit module Foo;\n"); };
+    my @changes = watch-next(%h, timeout-ms => 5000);
+    ok @changes.elems >= 1, '原生监听收到变更事件';
+    ok @changes.grep({ .<path>.contains('Foo.rakumod') }) > 0, '事件包含 Foo.rakumod';
+    ok @changes.grep({ .<kind> eq 'added' || .<kind> eq 'modified' }) > 0, '事件 kind 合法';
+    my @drain = watch-drain(%h);
+    ok @drain.elems >= 0, 'watch-drain 可调用';
+
+    # .precomp 忽略
+    my $ign = $dir.add('.precomp');
+    $ign.mkdir;
+    my $ignf = $ign.add('ignored.bin');
+    start { sleep 0.4; $ignf.spurt("x"); };
+    my @ign-events = watch-next(%h, timeout-ms => 900);
+    is @ign-events.elems, 0, '.precomp 下的变化被忽略';
+
+    # 同一句柄继续工作
+    my $bar = $dir.add('lib/Bar.rakumod');
+    start { sleep 0.4; $bar.spurt("unit module Bar;\n"); };
+    my @ev2 = watch-next(%h, timeout-ms => 4000);
+    ok @ev2.elems >= 1 && @ev2.grep({ .<path>.contains('Bar.rakumod') }) > 0, '同一 watcher 继续上报后续变更';
+    watch-stop(%h);
+    ok True, 'watch-stop 正常返回';
+}
+else {
+    skip 'Windows ReadDirectoryChangesW 原生测试（仅 Windows）', 7;
+}
+
+# ---- 4. watch-once（原生或降级） ----
+if $*DISTRO.is-win {
+    my $f2 = $dir.add('lib/Once.rakumod');
+    start { sleep 0.5; $f2.spurt("unit module Once;\n"); };
+    my %once = watch-once(root => $dir.Str, backend => 'windows', timeout-ms => 5000, debounce-ms => 120);
+    is %once<schema>, 'precache-watch-1', 'watch-once schema';
+    ok %once<ok>, 'watch-once ok';
+    ok %once<timed_out> == False, 'watch-once 收到事件';
+    is %once<backend>, 'windows', 'watch-once backend=windows';
+    ok %once<changes>.elems >= 1, 'watch-once changes';
+}
+else {
+    skip 'watch-once 原生测试（仅 Windows）', 5;
+}
+
+# ---- 5. 失败透明降级：请求不可用后端 → poll + fallback_reason ----
+my Str $bad-backend = $*DISTRO.is-win ?? 'inotify' !! 'windows';
+my %hf = watch-start(root => $dir.Str, backend => $bad-backend, debounce-ms => 100);
+is %hf<backend>, 'poll', '不可用后端降级到 poll';
+ok %hf<fallback_reason>.chars > 0, '记录 fallback_reason';
+like %hf<fallback_reason>, /:i inotify | windows/, 'fallback_reason 提及请求后端';
+watch-stop(%hf);
+
+# poll 后端真实检测
+my %hp = watch-start(root => $dir.Str, backend => 'poll', debounce-ms => 100);
+is %hp<backend>, 'poll', '显式 poll 后端';
+my $pf = $dir.add('lib/Polled.rakumod');
+start { sleep 0.5; $pf.spurt("unit module Polled;\n"); };
+my @pev = watch-next(%hp, timeout-ms => 4000);
+ok @pev.elems >= 1 && @pev.grep({ .<path>.contains('Polled.rakumod') }) > 0, 'poll 后端检测新增文件';
+watch-stop(%hp);
+
+# ---- 6. Linux 原生 inotify 分支（仅 Linux） ----
+if $*DISTRO.name.lc.starts-with("linux") {
+    my $lf = $dir.add('lib/LinuxOnly.rakumod');
+    start { sleep 0.5; $lf.spurt("unit module LinuxOnly;\n"); };
+    my %lo = watch-once(root => $dir.Str, backend => 'inotify', timeout-ms => 5000, debounce-ms => 120);
+    is %lo<backend>, 'inotify', 'Linux inotify 原生后端';
+    ok %lo<ok>, 'Linux inotify 监听 ok';
+    ok %lo<timed_out> == False, 'Linux inotify 收到事件';
+    ok %lo<changes>.elems >= 1, 'Linux inotify changes 非空';
+    is %lo<fallback_reason>, '', 'Linux inotify 无降级';
+}
+else {
+    skip 'Linux inotify 原生测试（仅 Linux）', 5;
+}
+
+rm-all($dir);
+done-testing;
