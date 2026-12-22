@@ -7,6 +7,7 @@ use lib $?FILE.IO.parent.parent.add('lib');
 use JSON::Fast;
 use Precache::XRay;
 use Precache::Contract;
+use Precache::Redact;
 
 sub usage(--> Nil) {
     print qq:to/HELP/;
@@ -15,6 +16,8 @@ sub usage(--> Nil) {
     用法：
       precache-xray [--module-log=FILE] [--startup-json=FILE]
                     [--compile-profile=FILE] [--prof=CMD] [--json]
+                    [--redact] [--save=FILE]
+      precache-xray diff OLD.json NEW.json [--json] [--redact]
 
     输入至少一个：
       --module-log=FILE      RAKUDO_MODULE_DEBUG=1 日志
@@ -22,23 +25,79 @@ sub usage(--> Nil) {
       --compile-profile=FILE 编译 profile（.sql/.db，经 prof CLI 转换）
       --prof=CMD             指定 prof 命令/脚本路径
       --json                 机器可读 JSON（schema precache-xray-1）
+      --redact               JSON/文本中的绝对路径替换为 <HOME>/<WORK>/<PATH>
+      --save=FILE            把本次 X-Ray JSON 报告保存到文件（供 diff 使用）
+
+    diff 子命令：比较两次 X-Ray 报告（计数、路径集合、hints、编译耗时），
+      输出 schema=precache-xray-diff-1；verdict=regressed/improved/unchanged。
     HELP
 }
 
+sub die-json(Str:D $msg, Bool:D $as-json --> Nil) {
+    if $as-json {
+        say to-json(contract-json(%( schema => 'precache-xray-1', ok => False, error => $msg )), :sorted-keys);
+    }
+    else {
+        note "xray 失败：{$msg}";
+    }
+    exit 2;
+}
+
+sub run-diff(@rest --> Nil) {
+    my Bool $as-json = ?@rest.grep({ $_ eq '--json' });
+    my Bool $redact = ?@rest.grep({ $_ eq '--redact' });
+    my @files = @rest.grep({ !.starts-with('--') }).map(*.Str).List;
+    if @files.elems != 2 {
+        note '用法：precache-xray diff OLD.json NEW.json [--json] [--redact]';
+        exit 2;
+    }
+    my sub load-report(Str:D $path) {
+        die "文件不存在：$path" unless $path.IO.e && $path.IO.f;
+        my $j = try { from-json($path.IO.slurp(:enc<utf8>)) };
+        die "JSON 解析失败：$path" unless $j.defined && $j ~~ Hash;
+        $j.Hash;
+    }
+    my $a = try { load-report(@files[0]) };
+    die-json('读取失败：' ~ $!.message, $as-json) if $!.defined;
+    my $b = try { load-report(@files[1]) };
+    die-json('读取失败：' ~ $!.message, $as-json) if $!.defined;
+    my $diff = try { Precache::XRay::diff-reports($a, $b) };
+    die-json($!.message.Str, $as-json) if $!.defined;
+    if $as-json {
+        my $out = contract-json(%$diff);
+        $out = redact-json($out) if $redact;
+        say to-json($out, :sorted-keys);
+    }
+    else {
+        for Precache::XRay::format-diff($diff) -> $line {
+            say($redact ?? redact-text($line) !! $line);
+        }
+    }
+    exit 0;
+}
+
+if @*ARGS.elems >= 1 && @*ARGS[0].Str eq 'diff' {
+    run-diff(@*ARGS[1 .. *]);
+}
+
 my Bool $as-json = ?@*ARGS.grep({ $_ eq '--json' });
+my Bool $redact = False;
 my Str $module-log = '';
 my Str $startup-json = '';
 my Str $compile-profile = '';
 my Str $prof = '';
+my Str $save = '';
 
 for @*ARGS -> $a {
     given $a {
         when '--json' { $as-json = True }
+        when '--redact' { $redact = True }
         when '--help' | '-h' { usage(); exit 0 }
         when /^ '--module-log=' (.+) $/ { $module-log = ~$0 }
         when /^ '--startup-json=' (.+) $/ { $startup-json = ~$0 }
         when /^ '--compile-profile=' (.+) $/ { $compile-profile = ~$0 }
         when /^ '--prof=' (.+) $/ { $prof = ~$0 }
+        when /^ '--save=' (.+) $/ { $save = ~$0 }
         default {
             if $as-json {
                 say to-json(contract-json(%( schema => 'precache-xray-1', ok => False,
@@ -59,19 +118,23 @@ my $report = try {
 };
 my $err = $!;
 if $err.defined {
-    if $as-json {
-        say to-json(contract-json(%( schema => 'precache-xray-1', ok => False, error => $err.message.Str )), :sorted-keys);
-    }
-    else {
-        note "xray 失败：{$err.message}";
-    }
-    exit 2;
+    die-json($err.message.Str, $as-json);
+}
+
+if $save.chars {
+    my $io = $save.IO;
+    $io.parent.mkdir unless $io.parent.e;
+    $io.spurt(to-json(%$report, :sorted-keys), :enc('utf8'));
 }
 
 if $as-json {
-    say to-json(contract-json(%$report), :sorted-keys);
+    my $out = contract-json(%$report);
+    $out = redact-json($out) if $redact;
+    say to-json($out, :sorted-keys);
 }
 else {
-    .say for Precache::XRay::format-report($report);
+    for Precache::XRay::format-report($report) -> $line {
+        say($redact ?? redact-text($line) !! $line);
+    }
 }
 exit 0;

@@ -1,0 +1,17 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "runtime_version_changed",
+  "category": "runtime_version_changed",
+  "title": "Rakudo / Moar 版本升级：bundle platform 与当前运行时不一致",
+  "facts": {
+    "module": "Foo",
+    "raku_version": "2026.11",
+    "artifact_raku_version": "2026.09",
+    "moar_version": "2026.11",
+    "artifact_moar_version": "2026.09",
+    "backend": "moar",
+    "artifact_backend": "moar",
+    "log_evidence": ["Precompiling lib/Foo.rakumod (platform tag changed)"]
+  },
+  "expected": { "cause": "runtime_version_changed", "confidence": "high" }
+}

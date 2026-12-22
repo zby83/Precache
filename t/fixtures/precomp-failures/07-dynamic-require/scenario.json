@@ -1,0 +1,12 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "dynamic_require",
+  "category": "dynamic_require",
+  "title": "动态/条件 require：运行时才解析的加载，静态预热不可见",
+  "facts": {
+    "module": "Foo",
+    "dynamic_require": true,
+    "log_evidence": ["try-load Foo::Plugin::Alpha", "try-load Foo::Plugin::Beta", "Loading precompiled lib/Foo.rakumod"]
+  },
+  "expected": { "cause": "dynamic_require", "confidence": "medium" }
+}

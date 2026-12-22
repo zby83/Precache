@@ -1,0 +1,14 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "dependency_changed",
+  "category": "dependency_changed",
+  "title": "依赖模块变更：Foo 自身源文件未变，但依赖 Bar 变了",
+  "facts": {
+    "module": "Foo",
+    "recorded_source_hash": "5c5c5c5c5c",
+    "source_hash": "5c5c5c5c5c",
+    "dep_changed": ["Bar"],
+    "log_evidence": ["Precompiling lib/Bar.rakumod", "Precompiling lib/Foo.rakumod", "Loading precompiled lib/Baz.rakumod"]
+  },
+  "expected": { "cause": "dependency_changed", "confidence": "medium" }
+}

@@ -1,0 +1,17 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "path_repo_mismatch",
+  "category": "path_repo_mismatch",
+  "title": "仓库路径/身份变化：precomp 内嵌绝对路径与新位置不匹配",
+  "facts": {
+    "module": "Foo",
+    "repo_id": "repo-b-2f9a",
+    "artifact_repo_id": "repo-a-1c3d",
+    "artifact_path": "D:/work/oldrepo",
+    "path": "D:/work/newrepo",
+    "source_hash": "5c5c5c5c5c",
+    "recorded_source_hash": "5c5c5c5c5c",
+    "log_evidence": ["Precompiling lib/Foo.rakumod", "precomp path key mismatch"]
+  },
+  "expected": { "cause": "path_repo_mismatch", "confidence": "high" }
+}

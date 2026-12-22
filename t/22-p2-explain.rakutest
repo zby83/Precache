@@ -1,0 +1,151 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::Explain;
+use Precache::Redact;
+use Precache::Doctor;
+
+# 0.21.0 —— P2 余项：precache explain / doctor --precomp 归因整合 + 10 类失效场景 fixture 准确率验收。
+
+my $root = $?FILE.IO.parent.parent;
+my IO::Path $fx-dir = $root.add('t/fixtures/precomp-failures');
+my $bin-explain = $root.add('bin/precache-explain.raku');
+my $bin-doctor = $root.add('bin/precache-doctor.raku');
+my $bin-pre = $root.add('bin/precache');
+
+my @files = $fx-dir.dir.map({ $_.add('scenario.json') }).grep({ $_.e }).sort({ $_.Str });
+is @files.elems, 10, '10 类失效场景 fixture 齐全';
+
+my %seen;
+my Int $ok = 0;
+for @files -> $f {
+    my %fx = from-json($f.slurp(:enc<utf8>));
+    my %facts = %(%fx<facts>);
+    my %exp = %(%fx<expected>);
+    %seen{%fx<category>.Str} = True;
+    my @attrs = classify(%facts);
+    if @attrs.elems && @attrs[0]<cause> eq %exp<cause> {
+        $ok++;
+    }
+    else {
+        diag "fixture {%fx<id>} 期望 {%exp<cause>} 实际 " ~ (@attrs[0]<cause> // 'nil');
+    }
+    is @attrs[0]<cause>, %exp<cause>, "fixture {%fx<id>} 分类正确";
+}
+is %seen.keys.elems, 10, '10 个不同 category';
+is $ok, 10, '准确率验收：10/10 = 100%';
+is all-causes().elems, 10, 'all-causes 覆盖 10 类';
+for all-causes() -> $c {
+    ok cause-info($c)<label>.chars > 0, "cause-info($c) 有标签";
+}
+
+# CLI 路径：逐个 fixture 跑 --assert-expected（真实进程，验收口径）
+my $cli-ok = 0;
+for @files -> $f {
+    my $p = run $*EXECUTABLE.Str, $bin-explain.Str, "--facts={$f.Str}", '--json', '--assert-expected', :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    $p.exitcode == 0 or diag "explain CLI {$f.parent.basename}: exit {$p.exitcode} $err";
+    my $j = try { from-json($out) };
+    if $p.exitcode == 0 && $j.defined && $j ~~ Hash {
+        my %fx = from-json($f.slurp(:enc<utf8>));
+        $cli-ok++ if ($j<primary_cause> // '') eq %fx<expected><cause>;
+    }
+}
+is $cli-ok, 10, 'CLI --assert-expected：10/10 通过';
+
+# 结构 & contract
+my $p1 = run $*EXECUTABLE.Str, $bin-explain.Str,
+    "--facts={@files[0].Str}", '--json', :out, :err;
+my $o1 = $p1.out.slurp(:close);
+$p1.err.slurp(:close);
+my %j1 = from-json($o1);
+is %j1<schema>, 'precache-explain-1', 'explain schema';
+is %j1<kind>, 'precomp-explain', 'explain kind';
+is %j1<schema>, 'precache-explain-1', 'contract-json 保留 schema';
+ok %j1<tool><version>.chars > 0, 'contract-json 带 tool.version';
+ok %j1<summary><suggestion>.chars > 0, 'summary 有 suggestion';
+ok %j1<summary><evidence>.elems > 0, 'summary 有 evidence';
+
+# 文本视图
+my $pt = run $*EXECUTABLE.Str, $bin-explain.Str, "--facts={@files[0].Str}", :out, :err;
+my $ot = $pt.out.slurp(:close);
+$pt.err.slurp(:close);
+is $pt.exitcode, 0, 'explain 文本模式 exit 0';
+like $ot, /'Precache Explain'/, '文本视图标题';
+like $ot, /source_hash_changed/, '文本视图含 primary cause';
+
+# doctor --precomp 整合
+my $pd = run $*EXECUTABLE.Str, $bin-doctor.Str, '--precomp',
+    "--facts={@files[3].Str}", '--json', :out, :err;
+my $od = $pd.out.slurp(:close);
+my $ed = $pd.err.slurp(:close);
+is $pd.exitcode, 0, "doctor --precomp exit 0 ($ed)";
+my %jd = from-json($od);
+is %jd<schema>, 'precache-doctor-1', 'doctor --precomp schema';
+is %jd<kind>, 'precomp', 'doctor --precomp kind';
+is %jd<primary_cause>, 'path_repo_mismatch', 'doctor --precomp 归因与 explain 一致';
+ok %jd<precomp><attributions>.elems == 1, 'doctor --precomp 内嵌 explain 报告';
+
+# shim 路由：precache explain / precache doctor --precomp
+my $pr = run $*EXECUTABLE.Str, '-I' ~ $root.add('lib').Str, $bin-pre.Str,
+    'explain', "--facts={@files[0].Str}", '--json', :out, :err;
+my $orr = $pr.out.slurp(:close);
+my $er = $pr.err.slurp(:close);
+is $pr.exitcode, 0, "precache explain 路由 exit 0 ($er)";
+my $jr = try { from-json($orr) };
+ok $jr.defined && $jr ~~ Hash && $jr<primary_cause> eq 'source_hash_changed', 'precache explain 路由输出正确';
+
+my $prd = run $*EXECUTABLE.Str, '-I' ~ $root.add('lib').Str, $bin-pre.Str,
+    'doctor', '--precomp', "--facts={@files[5].Str}", '--json', :out, :err;
+my $ord = $prd.out.slurp(:close);
+$prd.err.slurp(:close);
+is $prd.exitcode, 0, 'precache doctor --precomp 路由 exit 0';
+my $jrd = try { from-json($ord) };
+ok $jrd.defined && $jrd ~~ Hash && $jrd<primary_cause> eq 'dependency_missing', 'precache doctor --precomp 归因正确';
+
+# 真实探针：manifest platform 不匹配 → runtime_version_changed
+my $dir = $*TMPDIR.add("precache-explain-{$*PID}");
+$dir.mkdir;
+my IO::Path $mf = $dir.add('manifest.json');
+$mf.spurt(to-json(%(
+    schema => 1, package => 'Demo', version => '0.1.0',
+    platform => %( raku => '1999.01', moar => '1999.01', backend => 'moar', os => 'plan9', arch => 'x' ),
+    provides => %( 'Demo::Foo' => %( source => 'lib/Demo/Foo.rakumod', precomp => 'precomp/foo.bc' ) ),
+)), :enc('utf8'));
+my %re = explain(:manifest($mf.Str));
+is %re<primary_cause>, 'runtime_version_changed', 'manifest platform 不匹配 → runtime_version_changed';
+is %re<summary><confidence>, 'high', 'platform 不匹配高置信';
+ok %re<summary><evidence>.first({ /raku/ }).defined, '证据含 raku 版本差异';
+
+# manifest provides 缺失 → precomp_missing
+my IO::Path $mf2 = $dir.add('manifest2.json');
+my IO::Path $root2 = $dir.add('install'); $root2.mkdir;
+$mf2.spurt(to-json(%(
+    schema => 1, package => 'Demo', version => '0.1.0',
+    install_root => $root2.Str,
+    platform => current-platform(),
+    provides => %( 'Demo::Foo' => %( source => 'lib/Demo/Foo.rakumod', precomp => 'precomp/foo.bc' ) ),
+)), :enc('utf8'));
+my %re2 = explain(:manifest($mf2.Str));
+is %re2<primary_cause>, 'precomp_missing', 'provides.precomp 缺失 → precomp_missing';
+
+# 无输入 → unknown 兜底（不崩）
+my %re3 = explain();
+is %re3<primary_cause>, 'unknown', '无输入 → unknown 兜底';
+ok %re3<summary><suggestion>.chars > 0, 'unknown 也有建议';
+
+# 脱敏：把 fixture 的绝对路径事实脱敏
+my $pdoc = run $*EXECUTABLE.Str, $bin-doctor.Str, '--precomp',
+    "--facts={@files[3].Str}", '--json', '--redact', :out, :err;
+my $odoc = $pdoc.out.slurp(:close);
+$pdoc.err.slurp(:close);
+unlike $odoc, /$*HOME/, '--redact 输出不含 HOME';
+unlike $odoc, /'D:/'/, '--redact 输出不含盘符绝对路径';
+ok $odoc.contains('<PATH>') || $odoc.contains('<HOME>') || $odoc.contains('<WORK>'), '--redact 使用占位符';
+
+try $mf.unlink;
+try $mf2.unlink;
+try $root2.rmdir;
+try $dir.rmdir;
+done-testing;

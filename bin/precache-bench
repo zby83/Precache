@@ -1,0 +1,108 @@
+#!/usr/bin/env raku
+# =============================================================================
+# precache-bench —— 基准 + CI 门禁（P2 余项）
+# =============================================================================
+
+use lib $?FILE.IO.parent.parent.add('lib');
+use JSON::Fast;
+use Precache::Bench;
+use Precache::Contract;
+
+sub usage(--> Nil) {
+    print qq:to/HELP/;
+    precache-bench — 基准采样 + CI 门禁
+
+    用法：
+      precache-bench [--assert] [--json] [--redact]
+                     [--samples=3] [--warmup=1] [--timeout=60]
+                     [--only=bare_raku,precache_eval,module_load]
+                     [--entry=FILE]
+                     [--baseline=FILE] [--save-baseline=FILE]
+                     [--max-regression-pct=10] [--max-ms=NAME=MS]...
+
+    说明：
+      --assert                  CI 门禁：任一违规（绝对上限 / 相对基线回退 / workload 失败）→ exit 1
+      --samples=N               每个 workload 采样次数（默认 3）
+      --warmup=N                预热次数（默认 1，不计入统计）
+      --timeout=N               单个 workload 超时秒（默认 60；超时 exit 124）
+      --only=A,B                只跑指定 workload
+      --entry=FILE              追加 project_entry workload（raku FILE）
+      --baseline=FILE           基线 JSON（默认 <PRECACHE_HOME>/bench-baseline.json）
+      --save-baseline=FILE      跑完把本次中位数写成基线
+      --max-regression-pct=N    相对基线允许的最大回退百分比（默认 10）
+      --max-ms=NAME=MS          绝对中位数上限（可重复）
+      --json                    机器可读 JSON（schema=precache-bench-1）
+      --redact                  JSON 中的绝对路径替换为 <HOME>/<WORK>/<PATH>
+    HELP
+}
+
+my Bool $as-json = ?@*ARGS.grep({ $_ eq '--json' });
+my Bool $assert = False;
+my Bool $redact = False;
+my Int $samples = 3;
+my Int $warmup = 1;
+my Num $timeout = 60e0;
+my Str $only = '';
+my Str $entry = '';
+my Str $baseline = '';
+my Str $save-baseline = '';
+my Num $max-regression-pct = 10e0;
+my %max-ms;
+
+for @*ARGS -> $a {
+    given $a {
+        when '--json' { $as-json = True }
+        when '--assert' { $assert = True }
+        when '--redact' { $redact = True }
+        when '--help' | '-h' { usage(); exit 0 }
+        when /^ '--samples=' (\d+) $/ { $samples = max(1, +$0) }
+        when /^ '--warmup=' (\d+) $/ { $warmup = max(0, +$0) }
+        when /^ '--timeout=' (\d+) $/ { $timeout = max(1, +$0).Num }
+        when /^ '--only=' (.+) $/ { $only = ~$0 }
+        when /^ '--entry=' (.+) $/ { $entry = ~$0 }
+        when /^ '--baseline=' (.+) $/ { $baseline = ~$0 }
+        when /^ '--save-baseline=' (.+) $/ { $save-baseline = ~$0 }
+        when /^ '--max-regression-pct=' (\d+) $/ { $max-regression-pct = +$0.Num }
+        when /^ '--max-ms=' (.+?) '=' (\d+ (\. \d+)?) $/ { %max-ms{~$0} = +$1.Num }
+        default {
+            if $as-json {
+                say to-json(contract-json(%( schema => 'precache-bench-1', kind => 'error', ok => False,
+                    error => "未知参数：$a" )), :sorted-keys);
+            }
+            else {
+                note "未知参数：$a";
+            }
+            exit 2;
+        }
+    }
+}
+
+my $report = try {
+    Precache::Bench::bench(
+        :$entry, :$only, :$samples, :$warmup, :$timeout,
+        :$baseline, :$save-baseline, :$max-regression-pct,
+        :%max-ms, :$assert, :$redact
+    );
+};
+my $err = $!;
+if $err.defined {
+    if $as-json {
+        say to-json(contract-json(%( schema => 'precache-bench-1', kind => 'error', ok => False,
+            error => $err.message.Str )), :sorted-keys);
+    }
+    else {
+        note "bench 失败：{$err.message}";
+    }
+    exit 2;
+}
+
+if $as-json {
+    say to-json(contract-json(%$report), :sorted-keys);
+}
+else {
+    .say for Precache::Bench::format-bench($report);
+}
+
+my Bool $gate-ok = ($report<gate><passed> // True) ?? True !! False;
+my Bool $ok = ($report<ok> // True) ?? True !! False;
+exit(($assert && !$gate-ok) || !$ok ?? 1 !! 0);

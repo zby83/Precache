@@ -358,7 +358,24 @@ sub run-status(@args --> Int:D) {
 }
 
 #| shim 主入口：返回进程退出码（或内部 degrade 直接 exit）。
+sub run-tool-subcommand(Str:D $name, @args --> Int:D) {
+    my $root = $?FILE.IO.parent.parent.parent;
+    my $script = $root.add('bin').add("precache-$name");
+    my $script2 = $root.add('bin').add("precache-$name.raku");
+    my $found = ($script.e && $script.f) ?? $script
+        !! (($script2.e && $script2.f) ?? $script2 !! Nil);
+    my @cmd = $found.defined
+        ?? ($*EXECUTABLE.Str, $found.absolute.Str, |@args.map(*.Str))
+        !! ("precache-$name", |@args.map(*.Str));
+    my $proc = run |@cmd;
+    return ($proc.exitcode // 2).Int;
+}
+
 our sub shim-main(@args --> Int:D) is export {
+    # ---- 工具子命令：bench / explain / doctor 转交独立 CLI（不参与 daemon 协议）----
+    if @args.elems >= 1 && @args[0].Str (elem) <bench explain doctor>.List {
+        return run-tool-subcommand(@args[0].Str, @args[1 .. *].List);
+    }
     # ---- status [--json]：显式状态子命令（不降级直跑；exit 1 = daemon 未运行）----
     if @args.elems >= 1 && @args[0].Str eq 'status' {
         return run-status(@args);

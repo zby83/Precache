@@ -1,0 +1,118 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+
+# 0.21.0 —— P2 余项：precache bench --assert CI 门禁。
+
+my $root = $*PROGRAM.IO.parent.parent.absolute.Str;
+my $bin = $root.IO.add('bin/precache-bench').Str;
+my $shim = $root.IO.add('bin/precache').Str;
+my $raku = $*EXECUTABLE.absolute.Str;
+my $dir = $*TMPDIR.add("precache-bench-{$*PID}");
+$dir.mkdir;
+sub rm-all(IO::Path $d) {
+    for $d.dir -> $e { if $e.d { rm-all($e) } else { try $e.unlink } }
+    try $d.rmdir;
+}
+
+sub run-cli(*@args --> Hash) {
+    my $p = run $raku, $bin, |@args.map(*.Str), :out, :err;
+    my $o = $p.out.slurp(:close);
+    my $e = $p.err.slurp(:close);
+    %( exit => $p.exitcode, out => $o, err => $e );
+}
+
+my $base = $dir.add('baseline.json');
+my $common = ('--only=bare_raku', '--samples=1', '--warmup=0', '--timeout=40');
+
+# ---- 1. --assert 超限 → exit 1，gate.violations 非空 ----
+my %r1 = run-cli(|$common, '--max-ms=bare_raku=0.0001', '--assert', '--json');
+is %r1<exit>, 1, '超限 --assert exit 1';
+my %j1 = from-json(%r1<out>);
+is %j1<schema>, 'precache-bench-1', 'schema precache-bench-1';
+is %j1<kind>, 'run', 'kind run';
+ok %j1<workloads>.elems == 1, '仅运行指定 workload';
+is %j1<workloads>[0]<name>, 'bare_raku', 'workload 名';
+ok %j1<workloads>[0]<ok>, 'workload 执行成功';
+ok %j1<workloads>[0]<median_ms> > 0, 'median_ms > 0';
+ok %j1<workloads>[0]<samples_ms>.elems == 1, 'samples 1 条';
+ok %j1<gate><enabled>, 'gate enabled';
+nok %j1<gate><passed>, 'gate not passed';
+ok %j1<gate><violations>.elems >= 1, 'gate violations 非空';
+like %j1<gate><violations>[0], /bare_raku/, 'violation 指明 workload';
+
+# ---- 2. --assert 宽松上限 → exit 0 ----
+my %r2 = run-cli(|$common, '--max-ms=bare_raku=999999', '--assert', '--json');
+is %r2<exit>, 0, '上限内 --assert exit 0';
+my %j2 = from-json(%r2<out>);
+ok %j2<gate><passed>, 'gate passed';
+is %j2<gate><violations>.elems, 0, '无 violation';
+
+# ---- 3. 无 --assert：超限不失败，但 gate.enabled=false / passed=false ----
+my %r3 = run-cli(|$common, '--max-ms=bare_raku=0.0001', '--json');
+is %r3<exit>, 0, '无 --assert 不因 gate 失败';
+my %j3 = from-json(%r3<out>);
+ok %j3<gate><enabled> == False, 'gate.disabled';
+nok %j3<gate><passed>, '仍报告未通过';
+
+# ---- 4. --save-baseline ----
+my %r4 = run-cli(|$common, '--save-baseline=' ~ $base.Str, '--json');
+is %r4<exit>, 0, 'save-baseline exit 0';
+ok $base.e, 'baseline 文件写出';
+my %jb = from-json($base.slurp(:enc<utf8>));
+is %jb<schema>, 'precache-bench-1', 'baseline schema';
+is %jb<kind>, 'baseline', 'baseline kind';
+ok %jb<workloads><bare_raku><median_ms> > 0, 'baseline 记录 median_ms';
+ok %jb<generated_at>.chars > 0, 'baseline 有 generated_at';
+
+# ---- 5. baseline 回归超阈值 → --assert exit 1 ----
+my %jsmall = %jb;
+%jsmall<workloads> = %( bare_raku => %( median_ms => 0.0001 ) );
+$base.spurt(to-json(%jsmall, :sorted-keys), :enc('utf8'));
+my %r5 = run-cli(|$common, '--baseline=' ~ $base.Str, '--max-regression-pct=10', '--assert', '--json');
+is %r5<exit>, 1, 'baseline 回归 --assert exit 1';
+my %j5 = from-json(%r5<out>);
+ok %j5<gate><violations>.elems >= 1, '回归 violation';
+like %j5<gate><violations>[0], /基线/, 'violation 提及 baseline';
+ok %j5<config><baseline_used>, 'config.baseline_used=true';
+
+# ---- 6. baseline 宽松 → --assert exit 0 ----
+my %jbig = %jb;
+%jbig<workloads> = %( bare_raku => %( median_ms => 999999 ) );
+$base.spurt(to-json(%jbig, :sorted-keys), :enc('utf8'));
+my %r6 = run-cli(|$common, '--baseline=' ~ $base.Str, '--max-regression-pct=10', '--assert', '--json');
+is %r6<exit>, 0, 'baseline 宽松 --assert exit 0';
+my %j6 = from-json(%r6<out>);
+ok %j6<gate><passed>, '宽松 baseline gate passed';
+
+# ---- 7. --redact 脱敏 ----
+my %r7 = run-cli('--only=precache_eval', '--samples=1', '--warmup=0', '--timeout=60', '--max-ms=precache_eval=999999', '--assert', '--json', '--redact');
+is %r7<exit>, 0, 'precache_eval --assert --redact exit 0';
+unlike %r7<out>, /$*HOME.Str/, '--redact 无 HOME';
+unlike %r7<out>, /'C:'/, '--redact 无盘符路径';
+my %j7 = from-json(%r7<out>);
+is %j7<workloads>[0]<name>, 'precache_eval', 'precache_eval workload';
+
+# ---- 8. 文本输出 ----
+my %r8 = run-cli(|$common, '--max-ms=bare_raku=999999', '--assert');
+is %r8<exit>, 0, '文本模式 exit 0';
+like %r8<out>, /bare_raku/, '文本含 workload 名';
+like %r8<out>, /gate/, '文本含 gate 行';
+
+# ---- 9. 错误参数 → exit 2 ----
+my %r9 = run-cli('--bogus', '--json');
+is %r9<exit>, 2, '未知参数 exit 2';
+my %r10 = run-cli('--only=no_such_workload', '--json');
+is %r10<exit>, 2, '未知 workload exit 2';
+
+# ---- 10. 通过 precache 子命令路由 ----
+my $p = run $raku, $shim, 'bench', '--only=bare_raku', '--samples=1', '--warmup=0', '--timeout=40',
+    '--max-ms=bare_raku=999999', '--assert', '--json', :out, :err;
+my $o = $p.out.slurp(:close);
+is $p.exitcode, 0, 'precache bench 路由 exit 0';
+my %j11 = from-json($o);
+is %j11<schema>, 'precache-bench-1', '路由输出 schema';
+ok %j11<gate><passed>, '路由 gate passed';
+
+rm-all($dir);
+done-testing;

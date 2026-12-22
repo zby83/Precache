@@ -217,3 +217,140 @@ our sub format-report(%report --> List:D) is export {
     }
     @lines.List;
 }
+
+#| 两次 X-Ray 报告的差分（P2 余项：diff 视图）。
+#| 只比较计数/路径集合/提示/编译耗时，不改变输入报告。
+our sub diff-reports(%a, %b --> Hash:D) is export {
+    die 'diff: 左侧不是 precache-xray-1 报告' unless (%a<schema> // '') eq 'precache-xray-1';
+    die 'diff: 右侧不是 precache-xray-1 报告' unless (%b<schema> // '') eq 'precache-xray-1';
+
+    my %mla = %(%a<module_log> // %());
+    my %mlb = %(%b<module_log> // %());
+    my %ca = %(%mla<counts> // %());
+    my %cb = %(%mlb<counts> // %());
+    my %count-key-set;
+    %count-key-set{$_} = True for %ca.keys;
+    %count-key-set{$_} = True for %cb.keys;
+    my @count-keys = %count-key-set.keys.List.sort;
+    my %counts;
+    for @count-keys -> $k {
+        my Int $x = (%ca{$k} // 0).Int;
+        my Int $y = (%cb{$k} // 0).Int;
+        %counts{$k} = %( before => $x, after => $y, delta => $y - $x );
+    }
+
+    my sub path-map(@events, Str:D $type) {
+        my %m;
+        for @events -> $e {
+            next unless ($e<type> // '') eq $type;
+            my Str $p = ($e<path> // '').Str;
+            %m{$p} = (%m{$p} // 0) + 1 if $p.chars;
+        }
+        %m;
+    }
+    my %pa-try = path-map(@(%mla<events> // ()), 'try-load');
+    my %pb-try = path-map(@(%mlb<events> // ()), 'try-load');
+    my %pa-pre = path-map(@(%mla<events> // ()), 'precompile');
+    my %pb-pre = path-map(@(%mlb<events> // ()), 'precompile');
+
+    my sub maps-diff(%x, %y) {
+        my @added = %y.keys.grep({ %x{$_}:!exists }).sort.map(-> $p { %( path => $p, count => %y{$p} ) });
+        my @removed = %x.keys.grep({ %y{$_}:!exists }).sort.map(-> $p { %( path => $p, count => %x{$p} ) });
+        my @changed;
+        for %y.keys.sort -> $p {
+            next unless %x{$p}:exists;
+            my Int $before = %x{$p}.Int;
+            my Int $after = %y{$p}.Int;
+            @changed.push: %( path => $p, before => $before, after => $after, delta => $after - $before ) if $before != $after;
+        }
+        %( added => @added.List, removed => @removed.List, changed => @changed.List );
+    }
+
+    my @ha = @(%a<hints> // ()).map(*.Str);
+    my @hb = @(%b<hints> // ()).map(*.Str);
+    my @hints-added = @hb.grep({ $_ ∉ @ha }).List;
+    my @hints-removed = @ha.grep({ $_ ∉ @hb }).List;
+
+    my %cmpa = %(%a<compile> // %());
+    my %cmpb = %(%b<compile> // %());
+    my Int $cta = (%cmpa<total-time-us> // 0).Int;
+    my Int $ctb = (%cmpb<total-time-us> // 0).Int;
+    my Int $cra = (%cmpa<routines> // 0).Int;
+    my Int $crb = (%cmpb<routines> // 0).Int;
+    my Bool $has-compile = %cmpa.elems > 0 || %cmpb.elems > 0;
+
+    my Int $try-delta = (%counts<try-load><delta> // 0).Int;
+    my Int $pre-delta = (%counts<precompile><delta> // 0).Int;
+    my Int $load-delta = (%counts<load-precompiled><delta> // 0).Int;
+    my Str $verdict =
+        ($pre-delta > 0 || $try-delta > 0) ?? 'regressed'
+        !! ($pre-delta < 0 || $load-delta > 0) ?? 'improved'
+        !! 'unchanged';
+
+    my %diff = %(
+        schema       => 'precache-xray-diff-1',
+        kind         => 'xray-diff',
+        ok           => True,
+        inputs       => %(
+            before => %( module_log => (%mla<path> // ''), hints => @ha.elems ),
+            after  => %( module_log => (%mlb<path> // ''), hints => @hb.elems ),
+        ),
+        counts       => %counts,
+        top_try_load => maps-diff(%pa-try, %pb-try),
+        top_precompile => maps-diff(%pa-pre, %pb-pre),
+        hints        => %( added => @hints-added, removed => @hints-removed ),
+        compile      => %(
+            present      => $has-compile,
+            total_before_us => $cta,
+            total_after_us  => $ctb,
+            total_delta_us  => $ctb - $cta,
+            routines_before => $cra,
+            routines_after  => $crb,
+            routines_delta  => $crb - $cra,
+        ),
+        summary      => %(
+            verdict    => $verdict,
+            precompile_delta => $pre-delta,
+            try_load_delta   => $try-delta,
+            load_precompiled_delta => $load-delta,
+            hints_added   => @hints-added.elems,
+            hints_removed => @hints-removed.elems,
+        ),
+    );
+    %diff;
+}
+
+#| diff 文本视图。
+our sub format-diff(%d --> List:D) is export {
+    my @lines;
+    @lines.push: 'Precache X-Ray diff';
+    my %c = %(%d<counts> // %());
+    for ('load-precompiled', 'precompile', 'try-load') -> $k {
+        next unless %c{$k}:exists;
+        my %x = %c{$k};
+        my Int $delta = %x<delta>.Int;
+        my Str $sign = $delta > 0 ?? "+{$delta}" !! $delta.Str;
+        @lines.push: sprintf('  %-16s %d -> %d  (%s)%s', $k, %x<before>, %x<after>, $sign,
+            ($k eq 'precompile' && $delta > 0) ?? '  <-- 重编增加' !! '');
+    }
+    my %s = %(%d<summary> // %());
+    @lines.push: 'verdict: ' ~ (%s<verdict> // 'unchanged');
+    my %pt = %(%d<top_try_load> // %());
+    for @(%pt<added> // ()) -> %e { @lines.push: '  try-load added:   ' ~ %e<path> ~ ' x' ~ %e<count> }
+    for @(%pt<removed> // ()) -> %e { @lines.push: '  try-load removed: ' ~ %e<path> ~ ' x' ~ %e<count> }
+    for @(%pt<changed> // ()) -> %e { @lines.push: '  try-load changed: ' ~ %e<path> ~ ' ' ~ %e<before> ~ ' -> ' ~ %e<after> }
+    my %pp = %(%d<top_precompile> // %());
+    for @(%pp<added> // ()) -> %e { @lines.push: '  precompile added: ' ~ %e<path> ~ ' x' ~ %e<count> }
+    for @(%pp<removed> // ()) -> %e { @lines.push: '  precompile removed: ' ~ %e<path> ~ ' x' ~ %e<count> }
+    for @(%pp<changed> // ()) -> %e { @lines.push: '  precompile changed: ' ~ %e<path> ~ ' ' ~ %e<before> ~ ' -> ' ~ %e<after> }
+    my %h = %(%d<hints> // %());
+    for @(%h<added> // ()) { @lines.push: "  hint +: $_" }
+    for @(%h<removed> // ()) { @lines.push: "  hint -: $_" }
+    my %cp = %(%d<compile> // %());
+    if %cp<present> {
+        @lines.push: sprintf('compile: total %.2fms -> %.2fms (%+.2fms), routines %d -> %d',
+            %cp<total_before_us>.Int / 1000, %cp<total_after_us>.Int / 1000,
+            %cp<total_delta_us>.Int / 1000, %cp<routines_before>.Int, %cp<routines_after>.Int);
+    }
+    @lines.List;
+}

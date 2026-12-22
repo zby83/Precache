@@ -1,0 +1,12 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "corrupt_precomp",
+  "category": "corrupt_precomp",
+  "title": "预编译产物损坏：反序列化/加载失败",
+  "facts": {
+    "module": "Foo",
+    "corrupt_precomp": true,
+    "log_evidence": ["Loading precompiled lib/Foo.rakumod", "Failed to deserialize precompiled module: truncated stream"]
+  },
+  "expected": { "cause": "corrupt_precomp", "confidence": "high" }
+}

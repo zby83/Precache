@@ -1,0 +1,14 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "precomp_format_changed",
+  "category": "precomp_format_changed",
+  "title": "precomp 格式/编译设置变更：旧产物格式不兼容",
+  "facts": {
+    "module": "Foo",
+    "precomp_format": "v2",
+    "artifact_precomp_format": "v1",
+    "settings_changed": ["RAKUDO_PRECOMP_WITH=0"],
+    "log_evidence": ["Precompiling lib/Foo.rakumod", "precomp format version mismatch"]
+  },
+  "expected": { "cause": "precomp_format_changed", "confidence": "high" }
+}

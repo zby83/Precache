@@ -14,6 +14,7 @@ use Precache::Snapshot;
 use Precache::Metrics;
 use Precache::Proto;
 use Precache::Warm;
+use Precache::Explain;
 use JSON::Fast;
 
 #| runtime.json 摘要（坏文件 → Nil）。
@@ -390,4 +391,28 @@ our sub why-json(--> Hash:D) is export {
 #| --gc：复用 Snapshot 的 gc；返回被删 id 列表。
 our sub gc(:$keep = 3, :$max-mb = 100 --> List) is export {
     Precache::Snapshot::gc-snapshots(keep => $keep.Int, max-mb => $max-mb.Int);
+}
+
+#| --precomp：与 precache explain 共用的 precomp 归因整合（doctor schema）。
+our sub precomp(
+    Str:D :$module-log = '',
+    Str:D :$startup-json = '',
+    Str:D :$root = '',
+    Str:D :$manifest = '',
+    Str:D :$facts = '',
+    --> Hash:D
+) is export {
+    my %r = Precache::Explain::explain(
+        :$module-log, :$startup-json, :$root, :$manifest, :facts-file($facts),
+    );
+    %(
+        schema        => 'precache-doctor-1',
+        kind          => 'precomp',
+        ok            => True,
+        generated_at  => DateTime.now.Str,
+        primary_cause => %r<primary_cause>,
+        summary       => %r<summary>,
+        attributions  => %r<attributions>,
+        precomp       => %r,
+    );
 }

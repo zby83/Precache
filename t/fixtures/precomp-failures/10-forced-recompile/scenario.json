@@ -1,0 +1,13 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "forced_recompile",
+  "category": "forced_recompile",
+  "title": "强制重编：RAKUDO_PRECOMP_FORCE / 显式清理触发",
+  "facts": {
+    "module": "Foo",
+    "forced": true,
+    "env": "RAKUDO_PRECOMP_FORCE=1",
+    "log_evidence": ["Precompiling lib/Foo.rakumod", "Precompiling lib/Bar.rakumod"]
+  },
+  "expected": { "cause": "forced_recompile", "confidence": "high" }
+}

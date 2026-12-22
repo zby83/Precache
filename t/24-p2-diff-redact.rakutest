@@ -1,0 +1,136 @@
+use Test;
+use lib 'lib';
+use JSON::Fast;
+use Precache::XRay;
+use Precache::Redact;
+
+# 0.21.0 —— P2 余项：两次运行 diff 视图 + JSON 路径脱敏 --redact。
+
+my $dir = $*TMPDIR.add("precache-p2diff-{$*PID}");
+$dir.mkdir;
+sub rm-all(IO::Path $d) {
+    for $d.dir -> $e { if $e.d { rm-all($e) } else { try $e.unlink } }
+    try $d.rmdir;
+}
+# ---- Redact 单元 ----
+my $home = $*HOME.Str;
+my $cwd = $*CWD.Str;
+is redact-text("home={$home}/proj/lib/Foo.rakumod"), 'home=<HOME>/proj/lib/Foo.rakumod', '替换 HOME';
+is redact-text("cwd={$cwd}"), 'cwd=<WORK>', '替换 CWD';
+is redact-text('at C:\Windows\System32\drivers\etc\hosts:3'), 'at <PATH>:3', '替换盘符绝对路径';
+is redact-text('read /etc/hosts then lib/Foo.rakumod'), 'read <PATH> then lib/Foo.rakumod', '替换 POSIX 绝对路径，保留相对路径';
+is redact-text('see https://example.com/a/b and https://x.y/z'), 'see https://example.com/a/b and https://x.y/z', '不破坏 URL';
+is redact-text('ratio 1/2 and try-load .\\lib\\Foo.rakumod'), 'ratio 1/2 and try-load .\\lib\\Foo.rakumod', '不破坏数字比与相对路径';
+
+my %j = redact-json(%(
+    path => "C:/work/{$*PID}/repo",
+    home => $home,
+    nested => %( cwd => $cwd, list => [ "C:\\Windows\\win.ini", $home, 42, True, "rel/lib/Foo.rakumod" ] ),
+    count => 5,
+));
+unlike %j<home>.Str, /$home/, 'JSON home 被脱敏';
+unlike %j<path>.Str, /C:/, 'JSON 绝对路径被脱敏';
+ok %j<nested><list>[0].contains('<PATH>'), '嵌套数组路径脱敏';
+is %j<nested><list>[1], '<HOME>', '嵌套数组 HOME 脱敏';
+is %j<nested><list>[2], 42, '数字原样';
+is %j<nested><list>[3], True, '布尔原样';
+is %j<nested><list>[4], 'rel/lib/Foo.rakumod', '相对路径原样';
+is %j<count>, 5, '顶层数字原样';
+ok %j<nested><cwd>.contains('<WORK>'), '嵌套 cwd 脱敏';
+
+# ---- diff：用真实 xray-report 构造两次运行 ----
+my $logA = $dir.add('a.log');
+$logA.spurt(q:to/LOG/, :enc('utf8'));
+ 1 RMD: try-load source at .\lib\Foo.rakumod
+ 1 RMD:   Loaded from .\lib\.precomp
+ 1 RMD: Loading precompiled
+        .\lib\.precomp\362F\94\949449ADE96E4FC209F23A7743B8EFEEF9280390
+ 1 RMD: Precompiling .\lib\Baz.rakumod into C:\x\Baz.bc (   )
+ 1 RMD: Precompiled .\lib\Baz.rakumod into C:\x\Baz.bc
+LOG
+my $logB = $dir.add('b.log');
+$logB.spurt(q:to/LOG/, :enc('utf8'));
+ 1 RMD: try-load source at .\lib\Foo.rakumod
+ 1 RMD:   Loaded from .\lib\.precomp
+ 1 RMD: Loading precompiled
+        .\lib\.precomp\362F\94\949449ADE96E4FC209F23A7743B8EFEEF9280390
+ 1 RMD: try-load source at .\lib\NewMod.rakumod
+ 1 RMD: Precompiling .\lib\NewMod.rakumod into C:\x\NewMod.bc (   )
+ 1 RMD: Precompiled .\lib\NewMod.rakumod into C:\x\NewMod.bc
+LOG
+
+my %ra = xray-report(:module-log($logA.Str));
+my %rb = xray-report(:module-log($logB.Str));
+my %d = diff-reports(%ra, %rb);
+is %d<schema>, 'precache-xray-diff-1', 'diff schema';
+is %d<kind>, 'xray-diff', 'diff kind';
+is %d<counts><try-load><before>, 1, 'try-load before=1';
+is %d<counts><try-load><after>, 2, 'try-load after=2';
+is %d<counts><try-load><delta>, 1, 'try-load delta=+1';
+is %d<counts><load-precompiled><delta>, 0, 'load-precompiled delta=0';
+is %d<counts><precompile><delta>, 0, 'precompile delta=0';
+is %d<top_try_load><added>.elems, 1, 'top try-load added=1';
+is %d<top_try_load><added>[0]<path>, '.\\lib\\NewMod.rakumod', 'added path 正确';
+is %d<top_try_load><added>[0]<count>, 1, 'added count=1';
+is %d<top_try_load><removed>.elems, 0, 'no removed try-load';
+is %d<summary><verdict>, 'regressed', 'summary 标出 try-load 回退';
+is %d<summary><try_load_delta>, 1, 'summary try_load_delta=+1';
+is %d<summary><precompile_delta>, 0, 'summary precompile_delta=0';
+ok %d<compile><present> ~~ Bool, 'compile.present 是 Bool';
+ok %d<compile><total_delta_us> ~~ Int, 'compile 保留 delta 字段';
+
+my @dt = format-diff(%d);
+ok @dt[0].contains('Precache X-Ray diff'), 'format-diff 标题';
+ok @dt.join("\n").contains('try-load'), 'format-diff 含计数行';
+ok @dt.join("\n").contains('NewMod.rakumod'), 'format-diff 含新增路径';
+ok @dt.join("\n").contains('regressed'), 'format-diff 标出回退';
+
+dies-ok { diff-reports(%(schema => 'nope'), %rb) }, '非 xray 报告抛错';
+dies-ok { diff-reports(%ra, %(schema => 'nope')) }, '右侧非 xray 报告抛错';
+
+# ---- CLI：--save + diff + --redact ----
+my $raku := $*EXECUTABLE.absolute.Str;
+my $xray-cli := $*PROGRAM.IO.parent.parent.add('bin/precache-xray').absolute.Str;
+my $repA = $dir.add('repA.json');
+my $repB = $dir.add('repB.json');
+
+sub run-cli(*@args --> Hash) {
+    my $p = run $raku, $xray-cli, |@args.map(*.Str), :out, :err;
+    my $o = $p.out.slurp(:close);
+    my $e = $p.err.slurp(:close);
+    %( exit => $p.exitcode, out => $o, err => $e );
+}
+my %s1 = run-cli('--module-log=' ~ $logA.Str, '--save=' ~ $repA.Str, '--json');
+is %s1<exit>, 0, 'xray --save exit 0';
+ok $repA.e, '--save 写出文件';
+my %s2 = run-cli('--module-log=' ~ $logB.Str, '--save=' ~ $repB.Str, '--json');
+is %s2<exit>, 0, 'xray --save second exit 0';
+
+my %dr = run-cli('diff', $repA.Str, $repB.Str, '--json');
+is %dr<exit>, 0, 'xray diff CLI exit 0';
+my %jd = from-json(%dr<out>);
+is %jd<schema>, 'precache-xray-diff-1', 'diff CLI schema';
+is %jd<counts><try-load><delta>, 1, 'diff CLI try-load delta';
+
+my %drt = run-cli('diff', $repA.Str, $repB.Str);
+is %drt<exit>, 0, 'xray diff 文本 exit 0';
+like %drt<out>, / 'Precache X-Ray diff' /, 'diff 文本标题';
+like %drt<out>, /NewMod\.rakumod/, 'diff 文本新增路径';
+
+my %dred = run-cli('diff', $repA.Str, $repB.Str, '--json', '--redact');
+is %dred<exit>, 0, 'diff --redact exit 0';
+unlike %dred<out>, /$home/, 'diff --redact 无 HOME';
+unlike %dred<out>, /'C:'/, 'diff --redact 无 C: 路径';
+
+my %xr = run-cli('--module-log=' ~ $logA.Str, '--json', '--redact');
+is %xr<exit>, 0, 'xray --redact exit 0';
+unlike %xr<out>, /'C:'/, 'xray --redact 无盘符路径';
+unlike %xr<out>, /'C:'/, 'xray --redact 无盘符路径';
+
+my %bad = run-cli('diff', $repA.Str);
+isnt %bad<exit>, 0, 'diff 少参数 exit != 0';
+my %badf = run-cli('diff', $repA.Str, $dir.add('missing.json').Str);
+isnt %badf<exit>, 0, 'diff 文件不存在 exit != 0';
+
+rm-all($dir);
+done-testing;

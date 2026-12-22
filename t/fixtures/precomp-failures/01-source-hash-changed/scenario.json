@@ -1,0 +1,14 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "source_hash_changed",
+  "category": "source_hash_changed",
+  "title": "源文件内容变更：warm 记录的 hash 与当前文件不一致",
+  "facts": {
+    "module": "Foo",
+    "recorded_source_hash": "6a1f0c8d2e",
+    "source_hash": "0b9c4e7f11",
+    "source_changed": ["lib/Foo.rakumod"],
+    "log_evidence": ["Precompiling lib/Foo.rakumod", "Loading precompiled lib/Bar.rakumod"]
+  },
+  "expected": { "cause": "source_hash_changed", "confidence": "high" }
+}

@@ -1,0 +1,14 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "dependency_missing",
+  "category": "dependency_missing",
+  "title": "依赖缺失：编译期报 Could not find",
+  "facts": {
+    "module": "Foo",
+    "missing_deps": ["Missing::Dep"],
+    "source_hash": "5c5c5c5c5c",
+    "recorded_source_hash": "5c5c5c5c5c",
+    "log_evidence": ["Could not find Missing::Dep in any of: lib, site", "Precompiling lib/Foo.rakumod failed"]
+  },
+  "expected": { "cause": "dependency_missing", "confidence": "high" }
+}

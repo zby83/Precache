@@ -1,6 +1,6 @@
 {
   "name": "Precache",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
@@ -13,7 +13,10 @@
     "bin/precache-snapshot",
     "bin/precache-xray",
     "bin/precache-warm",
-    "bin/precache-suggest"
+    "bin/precache-suggest",
+    "bin/precache-bench",
+    "bin/precache-explain.raku",
+    "bin/precache-doctor.raku"
   ],
   "depends": [
     "JSON::Fast"
@@ -22,14 +25,17 @@
     "Test"
   ],
   "provides": {
+    "Precache::Bench": "lib/Precache/Bench.rakumod",
     "Precache::Contract": "lib/Precache/Contract.rakumod",
     "Precache::Doctor": "lib/Precache/Doctor.rakumod",
+    "Precache::Explain": "lib/Precache/Explain.rakumod",
     "Precache::Isolation": "lib/Precache/Isolation.rakumod",
     "Precache::Manifest": "lib/Precache/Manifest.rakumod",
     "Precache::Metrics": "lib/Precache/Metrics.rakumod",
     "Precache::Paths": "lib/Precache/Paths.rakumod",
     "Precache::Proto": "lib/Precache/Proto.rakumod",
     "Precache::Proc": "lib/Precache/Proc.rakumod",
+    "Precache::Redact": "lib/Precache/Redact.rakumod",
     "Precache::Shim": "lib/Precache/Shim.rakumod",
     "Precache::Suggest": "lib/Precache/Suggest.rakumod",
     "Precache::Snapshot": "lib/Precache/Snapshot.rakumod",

@@ -1,0 +1,12 @@
+{
+  "schema": "precache-failure-fixture-1",
+  "id": "precomp_missing",
+  "category": "precomp_missing",
+  "title": "预编译产物缺失：没有对应 .precomp 文件",
+  "facts": {
+    "module": "Foo",
+    "precomp_exists": false,
+    "log_evidence": ["try-load lib/Foo.rakumod", "Loading precompiled lib/Foo.rakumod failed: not found"]
+  },
+  "expected": { "cause": "precomp_missing", "confidence": "high" }
+}
