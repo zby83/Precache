@@ -1,8 +1,21 @@
 # HANDOFF —— Precache 交接
 
-**当前版本：0.23.1** · 2026-12-22
+**当前版本：0.24.0** · 2026-12-23
 
 **工具链手册**：[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)（Datum 仓维护；Datum / Rakuish / RakuBench / Prof / Precache / raku-pm / Reku 七仓协作，Precache 篇见第 7 节）
+
+## v0.24.0 / 定位收窄：预编译兜底工具集（2026-12-23）
+
+- **背景**：`docs/STARTUP-AB-EVIDENCE.md` 的 A/B 实测（2026-12-23）证明——对「每次新进程跑短 `-e`」形态，Raku shim 自身启动 ~300ms + daemon 往返**净慢 ~1.5 倍**（base 200.9ms vs new 497.3ms）；输出等价性 ✅。即「常驻加速层」对最普遍的短命令形态是负优化；Robert 拍板收窄。
+- **定位**：v0.24.0 起 Precache = **Raku 预编译兜底工具集**（预热 warm / 计划 plan / 快照 snapshot / 诊断 doctor/explain / 建议 suggest / 差分基准 diff/bench），面向 precomp 缓存生命周期与健康，非常驻运行时代理。
+- **变更**：
+  - META6.json：description 改为「Raku 预编译兜底工具集…」；version → 0.24.0。**bin/provides 不动**（daemon/worker 本来就不在 META6 bin；`bin/precache` 保留——它是 status/version/exec/run 的载体，rakuish 实验接入依赖它）。
+  - README：顶部定位 / 状态表收窄条目 / 快速开始改为工具用法 / 架构分主路径与实验路径 / 目录标注【主路径】/ 里程碑加定位注记。
+  - DESIGN.md：新增「范围收窄补注（2026-12-23）」。
+  - roadmap：实施状态更新（P2/P3/P4 定位为工具能力；P6 原生薄 shim 已随定位一起淡出——不再需要「让 shim 变快」）。
+  - Datum 仓 `docs/TOOLCHAIN-MANUAL.md` Precache 篇同步收窄定位（Datum main 分支，见 Datum 仓 commit）。
+- **代码不变**：daemon/worker/shim 保留（实验路径 + 30 套测试全绿是保障网），只是不再是对外承诺。
+- 版本同步：META6.json / README / Changes / HANDOFF / roadmap → 0.24.0。测试：`t/30-version-guard.rakutest` 15 断言 + 全量 30 套回归全绿。
 
 ## v0.23.1 / 文档：README / HANDOFF 加入工具链手册入口（2026-12-22）
 

@@ -1,11 +1,11 @@
 {
   "name": "Precache",
-  "version": "0.23.1",
+  "version": "0.24.0",
   "auth": "zef:skyter10086",
   "authors": [
     "zef:skyter10086"
   ],
-  "description": "Raku 程序通用加速层：常驻进程摊销每次启动的固定成本（client / daemon / worker + 隔离分级 + precomp 快照 + 诊断），任意 raku 脚本/模块依赖树均可接入",
+  "description": "Raku 预编译兜底工具集：预热/预编译计划/快照/诊断/建议/差分基准（面向 precomp 缓存健康，非常驻加速）",
   "license": "MIT",
   "raku": ">=2025.12",
   "bin": [

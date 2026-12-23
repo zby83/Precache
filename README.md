@@ -1,21 +1,22 @@
 # Precache
 
-**当前版本：0.23.1**（以 `META6.json` 为唯一事实来源）
+**当前版本：0.24.0**（以 `META6.json` 为唯一事实来源）
 
-> **Raku 程序的通用加速层**：把每次进程启动必须重付的固定成本（实测基线上 1.7 s 里约 1.4 s）通过「常驻 + 隔离分级」摊销成单次几十毫秒；同时把 152 s 的全量 precomp 重建从「前台事故」降级为「后台消化」。
+> **Raku 预编译兜底工具集**：聚焦「预编译缓存健康」——预热（warm）、预编译计划（plan）、快照（snapshot）、诊断（doctor/explain）、建议（suggest）、差分基准（diff/bench）。它不承诺「让每次 raku 启动变快」的常驻加速层；那部分（daemon/worker/shim）经实测（见 `docs/STARTUP-AB-EVIDENCE.md`）对「每次新进程短命令」反而是负优化，已降级为可选实验，不作为默认入口。
 
-**范围**：所有 Raku 程序都能用 Precache 提速，不限于 Rakuish——任何 `raku` 脚本、`-e` 表达式、模块依赖树都可接入（设计文档 `docs/DESIGN.md` 里 Rakuish 是**首个接入用例**与实测基准；通用化的接口口径见 `docs/HANDOFF.md`）。
+**范围**：面向 precomp 缓存的生命周期与健康——**Raku 程序预编译的兜底工具**，不是运行时代理。任何「预编译缓存为什么没命中 / 该怎么预热 / 快照怎么备份」都归它管。
 
-Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以跑不了"都是设计失败（设计文档 G5 硬约束）——daemon 全挂时透明降级直跑，慢回 1.5 s 但结果一致。
+Precache 是**工具集**，不是运行时层。它不拦截 `raku` 调用（除非显式启用实验性 daemon）；工具本身失败绝不拖慢或阻断正常跑程序——这一条继承原 G5 硬约束（透明降级直跑）。
 
 完整设计见 [`docs/DESIGN.md`](docs/DESIGN.md)（v0.1 草案 + 范围补注，870 行）。
 
 **工具链手册**：[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)（Datum 仓维护；把 Datum / Rakuish / RakuBench / Prof / Precache / raku-pm / Reku 七仓串成一套工具链，Precache 篇见第 7 节）。
 
-## 状态（v0.23.1：一键写建议 + 自动差分基准 + precomp plan 消费 + 受控 worker profile）
+## 状态（v0.24.0：收窄为预编译兜底工具集）
 
 | 项 | 状态 |
 | :--- | :--- |
+| **定位收窄（v0.24.0）** | ✅ 从「通用加速层」收窄为「预编译兜底工具集」：预热/计划/快照/诊断/建议/差分基准为主；daemon/worker/shim 常驻加速经 A/B 实测对「每次新进程短命令」是负优化（`docs/STARTUP-AB-EVIDENCE.md`），降级为可选实验，不作默认入口（`bin/precache` 保留其 status/version/exec/run 工具功能） |
 | 工具链手册入口（v0.23.1） | ✅ README / HANDOFF 指向 Datum 仓维护的《[Raku 工具链使用手册](https://gitee.com/skyter10086/datum/blob/main/docs/TOOLCHAIN-MANUAL.md)》（7 仓协作，Precache 篇见第 7 节）；`t/30-version-guard.rakutest` 守卫 META6 / README / HANDOFF / Changes / roadmap 版本与入口一致 |
 | 设计文档 | ✅ `docs/DESIGN.md`（从侧栏文档原样入库 + 范围补注） |
 | `Precache::Proto` 帧编解码 | ✅ 4 字节大端长度 + UTF-8 JSON；半包/粘包/上限 + `FrameReader` |
@@ -43,38 +44,51 @@ Precache 是**加速层**，不是依赖层。任何"因为服务没起来所以
 | Worker profile C4（v0.23.0） | ✅ daemon `--profile-out=DIR` / `PRECACHE_PROFILE_OUT` 显式开启；`profile-collect`（别名 `worker-profile`）拉起独立短命 `raku --profile` worker，`runs` 次 eval 后 `shutdown` 优雅退出落盘（.sql / .mvmheap）；与常驻 worker 隔离、超时/失败只杀专用进程、服务保持；`status.worker_profile`；CLI `bin/precache-profile`（JSON schema `precache-worker-profile-1`、直跑回退 `direct_fallback`）；worker 支持 `shutdown` + profile 元数据；契约 `docs/WORKER-PROFILE-CONTRACT.md`；`t/29` 78 断言；不改 Prof |
 | P4 自动 profile 建议（v0.16.0 → v0.20.0） | ✅ `Precache::Suggest` + `bin/precache-suggest`：消费 Reku `reach --profile-suggest`（`reku-profile-suggest-1`；v0.17.0 起消费 eager/lazy 闭包与 `lazy_requires`/`routine`），支持多入口（`--entry` 可重复，省略自动取 META6 `bin`）、shared/union 闭包合并、重模块聚合诊断（含 `eager`/`eager_in`）、`raku-pm.precache` META6 草稿（`write_ready` 仅 confidence=certain）；v0.20.0 起 `profiles_draft` 自动生成可执行 profile 绑定（`bindings`/`profiles` + 项目本地 adapter 模块源码，handler 按 `req<direct>` 执行入口并返回结构化 `out/err/exit`；`meta6_draft` 自动带 `provides` 与 `profiles`）；输出 `lazy_reachable_modules`/`lazy_requires`（聚合带 entry）与 lazy warning，preload 仅覆盖 eager 闭包；`--json` schema `precache-suggest-1`、`--limit`；Reku 缺失/失败透明 `ok=false`（不硬依赖）；`t/18-suggest.rakutest` 94 断言、`t/21-suggest-bindings.rakutest` 33 断言 |
 
-## 快速开始（M1）
+## 快速开始（预编译兜底工具）
 
 ```bash
-# 1) 起 daemon（后台；PRECACHE_HOME 可指向临时目录做隔离）
-C:/rakudo/bin/raku.exe -Ilib bin/precache-daemon.raku
+cd C:/Users/Administrator/Precache
 
-# 2) 另一个终端：走 daemon 求值
-C:/rakudo/bin/raku.exe bin/precache -e 'say 1 + 1'
+# 1) 预热：扫描 lib/ + 依赖闭包 → 拓扑 → 内容 hash 变更 → 预编译（dry-run 不写状态）
+raku -Ilib bin/precache-warm --root="C:/Users/Administrator/Datum" --once --dry-run --json
 
-# 3) 调试开关：强制降级直跑（不走 daemon）
-PRECACHE_DISABLE=1 C:/rakudo/bin/raku.exe bin/precache -e 'say 1 + 1'
+# 2) 只读消费 raku-pm 的 precomp plan（它不写盘）
+raku -Ilib bin/precache-plan --file=plan.json --json
 
-# 4) 超时强杀：PRECACHE_TIMEOUT_MS 指定单请求超时（默认 30000）
-PRECACHE_TIMEOUT_MS=1500 C:/rakudo/bin/raku.exe bin/precache -e 'sleep 20'   # → exit 124
+# 3) 快照：把当前 precomp 缓存快照/还原（内容摘要 + 路径键 + 版本三键匹配）
+raku -Ilib bin/precache-snapshot create
+raku -Ilib bin/precache-snapshot list
+raku -Ilib bin/precache-snapshot gc --keep=3 --max-mb=100
 
-# 5) 蓝绿轮换阈值（daemon 启动时读环境）：每 N 个请求 / RSS 超阈值 预换新 worker
-PRECACHE_MAX_REQUESTS=3 C:/rakudo/bin/raku.exe -Ilib bin/precache-daemon.raku
+# 4) 诊断：precomp 为什么没命中 / 整体健康 / 归因
+raku -Ilib bin/precache-doctor.raku --json
+raku -Ilib bin/precache-explain.raku --module-log=module.log --json
+
+# 5) A/B 差分基准：同一命令 base / new 对比耗时与模块加载数
+raku -Ilib bin/precache-diff --base='raku -e "say 1"' --new='raku-pm run ... -- "say 1"' --samples=5 --json
 ```
 
-M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `raku`（G5）。
+实验性 daemon/shim 仍在源码树（`bin/precache-daemon.raku` / `bin/precache` / `bin/precache-worker.raku`）并保留在 META6 bin（含 `status`/`version`/`exec`/`run` 工具功能，供 rakuish 实验接入与 plan/suggest 配套运行），但**不作默认入口、不代表对外加速承诺**；项目主路径是上面的工具命令。
 
-## 架构（三层，设计文档 §5）
+## 架构
+
+**主路径（工具集）**：
 
 ```
-调用方 → precache-client（非 Raku 的轻 shim，<50ms）→ precache-daemon（调度/路由/超时）
+precache-warm / -plan / -snapshot / -doctor / -explain / -suggest / -diff / -bench
+        │  各自独立 CLI，只读写 precomp 缓存 / raku-pm plan / 项目 lib
+        ▼
+   precomp 缓存 / precomp-manifest.json / warm-state.json / 快照目录
+```
+
+**实验路径（常驻加速，不作为默认入口）**：
+
+```
+调用方 → precache-client（Raku shim，~300ms）→ precache-daemon（调度/路由/超时）
                                                           └→ precache-worker A/B（蓝绿轮换，常驻预加载目标模块）
 ```
 
-- **client**：读 `~/.precache/runtime.json` → loopback TCP 发帧；任何异常 → **透明降级** `exec raku <原命令>`
-- **daemon**：队列 / 路由 / 计时 / 强杀；不加载目标模块、不执行用户代码
-- **worker**：真正执行用户代码的常驻 Rakudo 进程（预加载哪些模块由项目配置；Rakuish 用例走它自己的 Cell 层）
-- 隔离三档：`shared`（长期复用）/ `recycled`（处理完强制轮换）/ `isolated`（一次性进程）
+A/B 实测结论：对「每次新进程短命令」，shim 自身启动（~300ms）+ daemon 往返盖过了省下的编译成本，**净慢 ~1.5 倍**（`docs/STARTUP-AB-EVIDENCE.md`）。因此常驻路径仅保留研究用途。
 
 ## 里程碑（设计文档 §13）
 
@@ -89,18 +103,26 @@ M1 只接 `-e '<code>'` 一种形态；其它参数形态自动降级为原生 `
 
 M1–M5 完全在 Precache 范围内；**M6 是外部依赖项**（Reku + 源码重构），单独排期。
 
+> **v0.24.0 定位注记**：上表 M1–M6 是「常驻加速层」历史里程碑（全部完成）；但 A/B 实测证明该形态对「每次新进程短命令」是负优化，因此 v0.24.0 起 **Precache 收窄为预编译兜底工具集**——上表里程碑的代码仍保留（含 30 套测试），作为工具的保障网与实验路径，不再作为项目对外的核心承诺。
+
 ## 目录
 
 ```
 Precache/
-├── bin/precache                  shim 入口（只几行，逻辑在 Precache::Shim）
-├── bin/precache-daemon.raku      daemon（单实例/调度/隔离开关/超时/蓝绿）
-├── bin/precache-worker.raku      worker（常驻 Rakudo，EVAL + 捕获输出）
-├── bin/precache-doctor.raku      诊断/运维（check / --why / --gc）
-├── bin/precache-snapshot         precomp 快照 CLI（create/restore/list/gc）
-├── bin/precache-suggest          P4 profile/preload 建议与重模块诊断 CLI（消费 Reku）
+├── bin/precache                  shim 主命令（实验路径；含 status/version/exec/run 工具功能）
+├── bin/precache-daemon.raku      daemon（实验路径；不在 META6 bin 安装面）
+├── bin/precache-worker.raku      worker（实验路径；不在 META6 bin 安装面）
+├── bin/precache-doctor.raku      诊断/运维（check / --why / --gc / --precomp）【主路径】
+├── bin/precache-explain.raku     逐条解释 precomp 失效原因【主路径】
+├── bin/precache-snapshot         precomp 快照 CLI（create/restore/list/gc）【主路径】
+├── bin/precache-warm             预热调度（依赖闭包拓扑 + 内容 hash）【主路径】
+├── bin/precache-plan             只读消费 raku-pm precomp plan【主路径】
+├── bin/precache-suggest          P4 profile/preload 建议（消费 Reku）【主路径】
+├── bin/precache-diff             A/B 差分基准（stdout 等价 + 耗时对比）【主路径】
+├── bin/precache-bench            基准采样 + CI 门禁【主路径】
+├── bin/precache-profile          worker profile 采集（--direct 可不连 daemon）【主路径】
 ├── lib/Precache/
-│   ├── Proto.rakumod             帧编解码 + FrameReader
+│   ├── Proto.rakumod             帧编解码 + FrameReader（实验路径）
 │   ├── Paths.rakumod             ~/.precache 布局 + PRECACHE_HOME
 │   ├── Isolation.rakumod         隔离分级静态筛查（shared/recycled/isolated）
 │   ├── Shim.rakumod              shim 实现（TCP 往返 + 降级）
@@ -111,6 +133,7 @@ Precache/
 └── docs/
     ├── DESIGN.md                 设计文档 v0.1（权威）
     ├── HANDOFF.md                交接：现状 / 各版记录 / 未决问题
+    ├── STARTUP-AB-EVIDENCE.md    启动优化 A/B 证据（定位收窄依据）
     └── WORKER-PROFILE-CONTRACT.md  worker profile 契约（C4）
 ```
 
