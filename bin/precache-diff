@@ -70,7 +70,7 @@ for @*ARGS -> $a {
         when /^ '--cwd=' (.+) $/ { $cwd = ~$0 }
         when /^ '--samples=' (\d+) $/ { $samples = +$0 }
         when /^ '--warmup=' (\d+) $/ { $warmup = +$0 }
-        when /^ '--timeout=' (.+) $/ { $timeout = +$0 }
+        when /^ '--timeout=' (.+) $/ { $timeout = +$0.Num }
         when /^ '--max-regression-pct=' (.+) $/ { $max-regression-pct = +$0 }
         when /^ '--improvement-pct=' (.+) $/ { $improvement-pct = +$0 }
         when /^ '--base-label=' (.+) $/ { $base-label = ~$0 }
